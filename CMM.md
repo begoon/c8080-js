@@ -153,10 +153,8 @@ Seen at `c1c443f`:
 
 ## Status in c8080-js
 
-`-m` is accepted but only defines `__CMM`. The source is then compiled as
-ordinary C, so with `cmm.h` included `a = b;` copies one memory variable to
-another. A simple program prints "Done" and gets wrong code without a warning;
-`push_pop` gives the warning "unhandled statement kind 'pushPop'".
+`-m` stops with the error "CMM (-m) is not supported". Up to 0.2.1 it was
+accepted and compiled the source as ordinary C, which gave wrong code.
 
 Supporting CMM would take a separate code generator next to
 `src/codegen/i8080/compile.ts`. Upstream's is about 1,100 lines of C++.

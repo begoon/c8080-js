@@ -16,7 +16,6 @@ import { asm, AsmError } from "asm8080";
 function usage(): void {
   console.log(`Usage: c8080 [options] file1.c file2.c ...
 Options:
-  -m         Compile CMM language
   -I<path>   Add include directory
   -Da        Set #define a 1
   -Da=b      Set #define a b
@@ -64,7 +63,6 @@ async function main(): Promise<number> {
     }
 
     const defines = [...opts.defines, "__C8080_COMPILER"];
-    if (opts.cmm) defines.push("__CMM");
 
     const pp = new Preprocessor({ fs: new NodeFileSystem(), includeDirs, defines });
     for (const src of opts.sources) pp.openFile(src);

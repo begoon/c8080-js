@@ -16,7 +16,6 @@ export type Options = {
   asmFile: string | null;
   printTreeBeforeOpt: boolean;
   printTreeAfterOpt: boolean;
-  cmm: boolean;
   defaultMode: "global" | "stack";
   includeDirs: string[];
   defines: string[];
@@ -30,7 +29,6 @@ export function parseArgs(argv: readonly string[]): Options {
     asmFile: null,
     printTreeBeforeOpt: false,
     printTreeAfterOpt: false,
-    cmm: false,
     defaultMode: "global",
     includeDirs: [],
     defines: [],
@@ -46,7 +44,7 @@ export function parseArgs(argv: readonly string[]): Options {
           case "V": o.printTreeBeforeOpt = true; continue;
           case "W": o.printTreeAfterOpt = true; continue;
           case "-": disableOptions = true; continue;
-          case "m": o.cmm = true; continue;
+          case "m": throw new Error("CMM (-m) is not supported");
           case "S": o.defaultMode = "stack"; continue;
           case "G": o.defaultMode = "global"; continue;
         }

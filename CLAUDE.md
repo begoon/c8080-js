@@ -100,6 +100,7 @@ Record any new divergence here so the reason survives refactors.
   we allow zero or one argument, which our ABI passes in `HL`.
 - **`#` and `##` follow standard C.** Upstream stringifies nested
   parameters by name and allows no spaces around `##`.
+- **No CMM.** `-m` is an error; `CMM.md` describes the language.
 - **`-DNAME` defines `1`**, as in gcc; upstream defines an empty macro.
 
 ## Conventions

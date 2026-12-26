@@ -6,7 +6,6 @@ describe("parseArgs", () => {
     const o = parseArgs(["hello.c"]);
     expect(o.outputFormat).toBe("cpm");
     expect(o.sources).toEqual(["hello.c"]);
-    expect(o.cmm).toBe(false);
   });
 
   test("combined short option values (-Orks, -Ifoo)", () => {
@@ -23,9 +22,8 @@ describe("parseArgs", () => {
     expect(o.includeDirs).toEqual(["inc"]);
   });
 
-  test("cmm flag", () => {
-    const o = parseArgs(["-m", "a.c"]);
-    expect(o.cmm).toBe(true);
+  test("-m is rejected: CMM is not supported", () => {
+    expect(() => parseArgs(["-m", "a.c"])).toThrow("CMM (-m) is not supported");
   });
 
   test("-S and -G select the default calling convention", () => {
