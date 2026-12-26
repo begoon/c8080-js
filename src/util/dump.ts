@@ -64,6 +64,10 @@ export function dumpNode(n: CNode, indent: string): string[] {
       emit(`unary ${n.op}`);
       child(n.arg);
       break;
+    case "cast":
+      emit(`cast ${formatType(n.type)}`);
+      child(n.arg);
+      break;
     case "binary":
       emit(`binary ${n.op}`);
       child(n.lhs);

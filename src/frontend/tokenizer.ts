@@ -70,6 +70,9 @@ export class Tokenizer {
   tokenEnd = 0;
   tokenInteger = 0n;
   tokenFloat = 0;
+  // Letters and digits glued to a number: `UL` in `1UL`, `F818h` in `0F818h`.
+  // Only the parser knows whether it is a valid C suffix or part of inline asm.
+  tokenSuffix = "";
 
   constructor(source: string, fileName: string) {
     this.source = source;
@@ -162,6 +165,9 @@ export class Tokenizer {
     }
 
     switch (c0) {
+      case 0x23: // #
+        if (this.peek() === 0x23) this.cursor++;
+        return "operator";
       case Number.NaN:
       case 0:
         this.cursor--;
@@ -184,11 +190,7 @@ export class Tokenizer {
         if (this.peek() === 0x2f || this.peek() === 0x3d) this.cursor++;
         return "operator";
       case 0x2e: // .
-        // `...` (ellipsis) — three consecutive dots. The reference c8080
-        // tokenizer has a `||` typo here (ctokenizer.cpp:202) that makes it
-        // also match `.X.` for any single char X, so e.g. `o.i.a` tokenises
-        // as `o` `.i.` `a` and won't parse. We diverge with `&&` to enable
-        // nested struct member access.
+        // `...` (ellipsis) needs three consecutive dots; `o.i.a` must stay separate tokens.
         if (this.peek() === 0x2e && this.peek(1) === 0x2e) this.cursor += 2;
         return "operator";
       case 0x2b: // +
@@ -252,34 +254,23 @@ export class Tokenizer {
       this.tokenInteger = BigInt(this.source.slice(start, end));
     }
 
-    if (radix === 10) {
-      const peek0 = this.source.charCodeAt(this.cursor);
-      if (peek0 === 0x2e || peek0 === 0x65 || peek0 === 0x45) {
-        let i = this.cursor;
-        if (peek0 === 0x2e) {
-          i++;
-          while (isDecDigit(this.source.charCodeAt(i))) i++;
-        }
-        const e = this.source.charCodeAt(i);
-        if (e === 0x65 || e === 0x45) {
-          i++;
-          const sign = this.source.charCodeAt(i);
-          if (sign === 0x2b || sign === 0x2d) i++;
-          const expStart = i;
-          while (isDecDigit(this.source.charCodeAt(i))) i++;
-          if (i === expStart) this.throwHere("number out of range");
-        }
-        const text = this.source.slice(start, i);
-        const f = Number.parseFloat(text);
-        if (!Number.isFinite(f)) this.throwHere("number out of range");
-        this.tokenFloat = f;
-        this.cursor = i;
-        this.kind = "float";
-        return;
-      }
-    }
-
     this.kind = "integer";
+    if (radix !== 16) this.scanFraction(start);
+
+    const suffixStart = this.cursor;
+    while (isIdentCont(this.peek())) this.cursor++;
+    this.tokenSuffix = this.source.slice(suffixStart, this.cursor);
+  }
+
+  private scanFraction(start: number): void {
+    const rest = /^(?:\.[0-9]*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)/.exec(this.source.slice(this.cursor, this.cursor + 64));
+    if (rest === null) return;
+    const end = this.cursor + rest[0].length;
+    const f = Number.parseFloat(this.source.slice(start, end));
+    if (!Number.isFinite(f)) this.throwHere("number out of range");
+    this.tokenFloat = f;
+    this.cursor = end;
+    this.kind = "float";
   }
 
   private scanQuoted(quote: number, kind: "string1" | "string2"): TokenKind {

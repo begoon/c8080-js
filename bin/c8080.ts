@@ -4,6 +4,7 @@ import { NodeFileSystem } from "../src/frontend/node-fs.ts";
 import { Preprocessor } from "../src/frontend/preprocessor.ts";
 import { Lex } from "../src/frontend/lex.ts";
 import { Parser } from "../src/frontend/parser.ts";
+import { collectReferencedNames, isExternDeclaration } from "../src/frontend/walk.ts";
 import { dumpProgram } from "../src/util/dump.ts";
 import { compileProgram } from "../src/codegen/i8080/compile.ts";
 import { wrapForFormat } from "../src/formats/wrap.ts";
@@ -17,7 +18,11 @@ function usage(): void {
 Options:
   -m         Compile CMM language
   -I<path>   Add include directory
-  -D<define> Set #define
+  -Da        Set #define a 1
+  -Da=b      Set #define a b
+  -Da(b)c    Set #define a(b) c
+  -S         __stack by default
+  -G         __global by default
   -o<file>   Set name for output binary file
   -a<file>   Set name for output assembler file
   -V         Print expression tree after parsing
@@ -49,12 +54,12 @@ async function main(): Promise<number> {
     const includeDirs = [...opts.includeDirs];
     if (existsSync(bundledInclude)) includeDirs.push(bundledInclude);
 
-    // Auto-add include/arch/<arch> for first -DARCH_* define.
+    // Auto-add include/arch/<arch> for every -DARCH_* define.
     for (const d of opts.defines) {
       const match = /^ARCH_([A-Za-z0-9_]+)(?:=.*)?$/.exec(d);
       if (match && existsSync(bundledInclude)) {
         const archDir = pathResolve(bundledInclude, "arch", match[1]!.toLowerCase());
-        if (existsSync(archDir)) { includeDirs.push(archDir); break; }
+        if (existsSync(archDir)) includeDirs.push(archDir);
       }
     }
 
@@ -63,8 +68,10 @@ async function main(): Promise<number> {
 
     const pp = new Preprocessor({ fs: new NodeFileSystem(), includeDirs, defines });
     for (const src of opts.sources) pp.openFile(src);
-    const parser = new Parser(new Lex(pp));
+    const parserOptions = { defaultMode: opts.defaultMode };
+    const parser = new Parser(new Lex(pp), parserOptions);
     const program = parser.parseProgram();
+    const warnings = [...pp.warnings];
 
     // Follow __link("file.c") attributes — parse those files too and merge their
     // functions/globals into the program.
@@ -72,11 +79,14 @@ async function main(): Promise<number> {
     const allFns = [...program.functions];
     const allGlobals = [...program.globals];
     const allLinks = new Map<string, { rel: string; sourceFile: string }>(parser.functionLinks);
-    // Functions already defined (have a body) — don't re-link.
-    const defined = new Set(program.functions.filter((f) => f.body !== null).map((f) => f.name));
-    // Collect called names from the AST.
-    const called = collectCalledNames(program);
-    const queue = [...called];
+    // Already defined functions and variables — don't re-link.
+    const defined = new Set<string>();
+    const noteDefinitions = (p: typeof program): void => {
+      for (const f of p.functions) if (f.body !== null) defined.add(f.name);
+      for (const g of p.globals) if (!isExternDeclaration(g)) defined.add(g.name);
+    };
+    noteDefinitions(program);
+    const queue = [...collectReferencedNames(program)];
     const considered = new Set<string>();
     while (queue.length > 0) {
       const name = queue.shift()!;
@@ -91,15 +101,14 @@ async function main(): Promise<number> {
       try {
         const subPp = new Preprocessor({ fs: new NodeFileSystem(), includeDirs, defines });
         subPp.openFile(resolved);
-        const subParser = new Parser(new Lex(subPp));
+        const subParser = new Parser(new Lex(subPp), parserOptions);
         const subProgram = subParser.parseProgram();
-        for (const f of subProgram.functions) {
-          allFns.push(f);
-          if (f.body !== null) defined.add(f.name);
-        }
+        warnings.push(...subPp.warnings);
+        noteDefinitions(subProgram);
+        allFns.push(...subProgram.functions);
         allGlobals.push(...subProgram.globals);
         for (const [n, l] of subParser.functionLinks) if (!allLinks.has(n)) allLinks.set(n, l);
-        for (const n of collectCalledNames(subProgram)) queue.push(n);
+        for (const n of collectReferencedNames(subProgram)) queue.push(n);
       } catch (e) {
         console.error(`warning: __link for '${name}' ('${link.rel}') failed to parse: ${(e as Error).message}`);
       }
@@ -114,7 +123,8 @@ async function main(): Promise<number> {
     // CP/M + Iskra expect code at ORG 0x0100 (TPA). All other formats (bare
     // bin, rks, and the RK86 tape envelopes) use ORG 0.
     const org = opts.outputFormat === "cpm" || opts.outputFormat === "iskra1080" ? 0x0100 : 0;
-    const { asm: asmSource, warnings } = compileProgram(finalProgram, { org });
+    const { asm: asmSource, warnings: compileWarnings } = compileProgram(finalProgram, { org });
+    warnings.push(...compileWarnings);
     for (const w of warnings) console.error(`warning: ${w}`);
 
     const firstSource = opts.sources[0]!;
@@ -165,38 +175,6 @@ async function main(): Promise<number> {
     console.error((e as Error).message);
     console.error("Compilation terminated due to error");
     return 1;
-  }
-}
-
-function collectCalledNames(program: { functions: readonly { body: import("../src/frontend/ast.ts").CNode | null }[] }): Set<string> {
-  const names = new Set<string>();
-  const visit = (n: import("../src/frontend/ast.ts").CNode | null): void => {
-    if (!n) return;
-    if (n.kind === "call" && n.target.kind === "var") names.add(n.target.name);
-    for (const child of childNodes(n)) visit(child);
-  };
-  for (const f of program.functions) visit(f.body);
-  return names;
-}
-
-function childNodes(n: import("../src/frontend/ast.ts").CNode): import("../src/frontend/ast.ts").CNode[] {
-  switch (n.kind) {
-    case "block": return [...n.stmts];
-    case "if": return n.else ? [n.cond, n.then, n.else] : [n.cond, n.then];
-    case "while": return [n.cond, n.body];
-    case "do": return [n.body, n.cond];
-    case "for": return [n.init, n.cond, n.step, n.body].filter((x): x is import("../src/frontend/ast.ts").CNode => x !== null);
-    case "return": return n.value ? [n.value] : [];
-    case "assign": return [n.target, n.value];
-    case "unary": return [n.arg];
-    case "binary": return [n.lhs, n.rhs];
-    case "call": return [n.target, ...n.args];
-    case "member": return [n.object];
-    case "switch": return [n.expr, n.body];
-    case "case": return [n.value];
-    case "load": return [n.target];
-    case "pushPop": return [...n.regs, n.body];
-    default: return [];
   }
 }
 

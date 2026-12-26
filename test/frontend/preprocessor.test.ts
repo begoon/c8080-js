@@ -19,6 +19,12 @@ function texts(tokens: PPToken[]): string[] {
   return tokens.filter((t) => t.kind !== "eof").map((t) => t.text);
 }
 
+function expand(source: string, defines: string[] = []): string {
+  const pp = makePP({ "/a.c": source }, [], defines);
+  pp.openFile("/a.c");
+  return texts(collect(pp)).join(" ");
+}
+
 describe("preprocessor — passthrough", () => {
   test("no directives — identical token stream", () => {
     const pp = makePP({ "/a.c": "int main() { return 0; }" });
@@ -91,12 +97,30 @@ describe("preprocessor — function-like macros", () => {
     expect(texts(collect(pp))).toEqual(["SQ", "+", "1"]);
   });
 
-  test("nested calls in args — outer macro stays disabled (c8080 quirk)", () => {
-    // c8080 substitutes raw arg text into the body, then tokenizes with the outer macro
-    // still disabled — unlike standard C which expands args before substitution.
+  test("nested calls of the same macro in args", () => {
     const pp = makePP({ "/a.c": `#define ADD(a,b) a+b\nADD(ADD(1,2), 3)` });
     pp.openFile("/a.c");
-    expect(texts(collect(pp))).toEqual(["ADD", "(", "1", ",", "2", ")", "+", "3"]);
+    expect(texts(collect(pp))).toEqual(["1", "+", "2", "+", "3"]);
+  });
+
+  test("an argument may use the caller's parameter of the same name", () => {
+    expect(expand(`#define F(a) [a]\n#define G(a) F(a+1)\nG(5)`)).toBe("[ 5 + 1 ]");
+  });
+
+  test("mutually recursive object macros stop", () => {
+    expect(expand(`#define A B\n#define B A\nA B`)).toBe("A B");
+  });
+
+  test("empty argument lists", () => {
+    expect(expand(`#define ID() 5\n#define P(x) <x>\nID() P()`)).toBe("5 < >");
+  });
+
+  test("too many arguments", () => {
+    expect(() => expand(`#define P(x) x\nP(1, 2)`)).toThrow("extra parameters in macro");
+  });
+
+  test("cli -D with arguments", () => {
+    expect(expand("SQ(3)", ["SQ(x)((x)*(x))"])).toBe("( ( 3 ) * ( 3 ) )");
   });
 
   test("nested calls via different macros are expanded", () => {
@@ -243,6 +267,80 @@ describe("preprocessor — #if expression evaluator", () => {
     const pp = makePP({ "/a.c": `#if 1 || defined(FOO)\nA\n#endif` });
     pp.openFile("/a.c");
     expect(texts(collect(pp))).toEqual(["A"]);
+  });
+});
+
+describe("preprocessor — # and ##", () => {
+  test("# uses the argument as written", () => {
+    expect(expand(`#define S(x) #x\n#define N(x) x\nS(N( 3 +  4 ))`)).toBe(`"N( 3 + 4 )"`);
+  });
+
+  test("# escapes string literals", () => {
+    expect(expand(`#define S(x) #x\nS("a\\n")`)).toBe(`"\\"a\\\\n\\""`);
+  });
+
+  test("XSTR idiom stringifies the expanded value", () => {
+    expect(expand(`#define S(x) #x\n#define XS(x) S(x)\n#define V 4+2\nXS(V)`)).toBe(`"4+2"`);
+  });
+
+  test("## joins identifiers and rescans the result", () => {
+    expect(expand(`#define J(a, b) a ## b\n#define xy 7\nJ(x, y) J(z, 1)`)).toBe("7 z1");
+  });
+
+  test("## drops the comma before empty variadic arguments", () => {
+    expect(expand(`#define L(f, ...) p(f, ## __VA_ARGS__)\nL(1) L(1, 2, 3)`)).toBe("p ( 1 ) p ( 1 , 2 , 3 )");
+  });
+
+  test("# without a parameter is an error", () => {
+    expect(() => expand(`#define E(x) #y\nE(1)`)).toThrow("'#' is not followed by a macro parameter");
+  });
+});
+
+describe("preprocessor — #elif", () => {
+  const chain = (define: string): string => expand(`${define}
+#if A == 1
+one
+#elif A <= 2
+two
+#elif A <= 3
+three
+#else
+many
+#endif`);
+
+  test("takes the first true branch, expanding macros", () => {
+    expect(["1", "2", "3", "4"].map((v) => chain(`#define A ${v}`))).toEqual(["one", "two", "three", "many"]);
+  });
+
+  test("#elifdef / #elifndef", () => {
+    expect(expand(`#define A\n#ifdef B\n1\n#elifndef A\n2\n#elifdef A\n3\n#else\n4\n#endif`)).toBe("3");
+  });
+
+  test("conditions after a taken branch are not evaluated", () => {
+    expect(expand(`#if 1\na\n#elif 1/0\nb\n#endif`)).toBe("a");
+  });
+
+  test("nested #elif in a skipped branch is ignored", () => {
+    expect(expand(`#if 0\n#if 0\na\n#elif 1\nb\n#endif\n#elif 1\nc\n#endif`)).toBe("c");
+  });
+
+  test("misplaced directives", () => {
+    expect(() => expand(`#if 1\n#else\n#else\n#endif`)).toThrow("#else after #else");
+    expect(() => expand(`#if 0\n#else\n#elif 1\n#endif`)).toThrow("#elif after #else");
+    expect(() => expand(`#elif 1`)).toThrow("#elif without #if");
+  });
+
+  test("function-like macros and defined() in one condition", () => {
+    expect(expand(`#define A\n#define TWICE(x) ((x)*2)\n#if defined(A) && TWICE(3) == 6\nyes\n#endif`)).toBe("yes");
+  });
+});
+
+describe("preprocessor — #warning", () => {
+  test("is reported and does not stop compilation", () => {
+    const pp = makePP({ "/a.c": `#warning old header\nx` });
+    pp.openFile("/a.c");
+    expect(texts(collect(pp))).toEqual(["x"]);
+    expect(pp.warnings).toEqual(["/a.c:1:1: #warning old header"]);
   });
 });
 

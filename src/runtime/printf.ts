@@ -29,13 +29,15 @@ int __printf_putchar(int c) {
 int __printf_putint(int val) {
     char buf[6];
     int j;
-    if (val < 0) { __printf_putchar('-'); val = -val; }
-    if (val == 0) { __printf_putchar('0'); return 0; }
+    unsigned rest;
+    rest = val;
+    if (val < 0) { __printf_putchar('-'); rest = -val; }
+    if (rest == 0) { __printf_putchar('0'); return 0; }
     j = 0;
-    while (val != 0) {
-        buf[j] = '0' + (val % 10);
+    while (rest != 0) {
+        buf[j] = '0' + (rest % 10);
         j = j + 1;
-        val = val / 10;
+        rest = rest / 10;
     }
     while (j > 0) {
         j = j - 1;

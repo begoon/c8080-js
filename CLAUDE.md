@@ -5,6 +5,11 @@ TypeScript port of Aleksey Morozov's c8080 compiler (C → Intel 8080).
 as the authoritative spec for language semantics, the `__global` ABI,
 CMM, and the tape formats (§5 / §11 / §14 are the most-cited sections).
 
+Upstream is <https://github.com/alemorf/c8080>. Last reviewed up to commit
+`c1c443f` (2026-07-19); start the next catch-up from there. Its optimizer,
+register-allocation and stdlib commits have no counterpart here: the codegen
+is our own and the stdlib is not bundled.
+
 ## Layout
 
 ```
@@ -13,13 +18,16 @@ src/
   cli.ts                  arg parsing, OutputFormat, formatExtension
   frontend/
     tokenizer.ts          character-level tokenizer
-    preprocessor.ts       #include, #define, #if (c8080-faithful macro
-                          semantics: raw-text substitution, no pre-
-                          expansion of args — preserve)
+    preprocessor.ts       #include, #define, #if, # and ##. Macro args
+                          are expanded lazily in the scope of the call
+                          (see Scope), so M(M(1)) works
     lex.ts                token stream with lookahead
     parser.ts             recursive-descent C parser, __link capture,
                           tracks variadic on CFunction
     symbols.ts            scoped symbol table
+    types.ts              exprType, sizeOf, foldConst — the only place
+                          for typing and constant folding
+    walk.ts               AST traversal, referenced-name collection
     ast.ts                CNode / CType / CVariable / CFunction
     fs.ts                 FileSystem interface + MemoryFileSystem
     node-fs.ts            NodeFileSystem (separate so browser bundle
@@ -64,10 +72,15 @@ use the `asm8080` JS API (`asm()`, `AsmError`, `wrapRk86File`).
   but cannot recurse (slots are static).
 - **`__stack`.** Recursion-capable. Callee body is unchanged from
   `__global` — recursion is enforced at the caller: `LHLD+PUSH` every
-  `__a_*` and `__l_*` slot, fill new args, `CALL`, `XCHG` to stash the
-  return value, `POP`/`SHLD` slots back in LIFO order, `XCHG` return
-  into `HL`. Word-sized params/locals only; larger emits a warning and
-  skips the call.
+  word of the callee's `__s_<func>` frame, fill new args, `CALL`, `XCHG`
+  to stash the return value, `POP`/`SHLD` the words back in LIFO order,
+  `XCHG` return into `HL`. Frames are padded to an even size. `-S` makes
+  this the default mode.
+- **Argument order.** Slots are shared by all calls of a function, so
+  when a later argument contains a call (or the function calls itself),
+  arguments wait on the CPU stack until all are evaluated.
+- **Calls by pointer.** At most one argument, in `HL`: the other slots
+  belong to a callee that isn't known at the call site.
 - **Variadic (`...`).** Caller stashes extras into a global
   `__va_args[]` word array before CALL; declared params still follow
   the `__global` convention. Mini printf / sprintf use this.
@@ -76,10 +89,11 @@ use the `asm8080` JS API (`asm()`, `AsmError`, `wrapRk86File`).
 
 Record any new divergence here so the reason survives refactors.
 
-- **Tokenizer `...` operator (src/frontend/tokenizer.ts).** Upstream's
-  `ctokenizer.cpp:202` uses `||` where it should use `&&`, making
-  `o.i.a` tokenise as `o .i. a` (real c8080 fails with "unexpected
-  '.i.'"). We diverge with `&&` so nested struct member access parses.
+- **Calls by pointer to `__global` functions.** Upstream rejects them;
+  we allow zero or one argument, which our ABI passes in `HL`.
+- **`#` and `##` follow standard C.** Upstream stringifies nested
+  parameters by name and allows no spaces around `##`.
+- **`-DNAME` defines `1`**, as in gcc; upstream defines an empty macro.
 
 ## Conventions
 
@@ -101,6 +115,6 @@ Record any new divergence here so the reason survives refactors.
 - 8-bit register-direct codegen (perf; correctness already fine)
 - Variadic > 8 args (fixed `__va_args[8]`)
 - Struct pass-by-value / return-by-value in function signatures
-- `__stack` with byte/struct/array locals (warns + skips today)
+- 32/64-bit arithmetic (`long` is sized right but computed in 16 bits)
+- List initializers for local variables (dropped)
 - `__init` / bss zeroing from `include/c8080/internal.c` not wired in
-- Signed-arithmetic overflow edges

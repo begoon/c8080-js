@@ -15,6 +15,7 @@ export type Options = {
   printTreeBeforeOpt: boolean;
   printTreeAfterOpt: boolean;
   cmm: boolean;
+  defaultMode: "global" | "stack";
   includeDirs: string[];
   defines: string[];
   sources: string[];
@@ -28,6 +29,7 @@ export function parseArgs(argv: readonly string[]): Options {
     printTreeBeforeOpt: false,
     printTreeAfterOpt: false,
     cmm: false,
+    defaultMode: "global",
     includeDirs: [],
     defines: [],
     sources: [],
@@ -43,6 +45,8 @@ export function parseArgs(argv: readonly string[]): Options {
           case "W": o.printTreeAfterOpt = true; continue;
           case "-": disableOptions = true; continue;
           case "m": o.cmm = true; continue;
+          case "S": o.defaultMode = "stack"; continue;
+          case "G": o.defaultMode = "global"; continue;
         }
       }
       let value = s.slice(2);

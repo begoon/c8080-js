@@ -36,6 +36,7 @@ export type CNode =
   | { readonly kind: "load"; readonly pos: SrcPos; readonly target: CNode }
   | { readonly kind: "assign"; readonly pos: SrcPos; readonly target: CNode; readonly value: CNode }
   | { readonly kind: "unary"; readonly pos: SrcPos; readonly op: UnaryOp; readonly arg: CNode }
+  | { readonly kind: "cast"; readonly pos: SrcPos; readonly type: CType; readonly arg: CNode }
   | { readonly kind: "binary"; readonly pos: SrcPos; readonly op: BinaryOp; readonly lhs: CNode; readonly rhs: CNode }
   | { readonly kind: "call"; readonly pos: SrcPos; readonly target: CNode; readonly args: readonly CNode[] }
   | { readonly kind: "member"; readonly pos: SrcPos; readonly object: CNode; readonly field: string; readonly arrow: boolean }
@@ -72,7 +73,8 @@ export type CVariable = {
   readonly name: string;
   readonly type: CType;
   readonly storage: "auto" | "static" | "extern" | "global" | "stack";
-  readonly address: number | null;
+  // __address(...): a number, or EQU text such as "__end" passed through to asm.
+  readonly address: string | null;
   readonly linkFile: string | null;
   readonly pos: SrcPos;
   readonly initializer: InitializerValue | null;
@@ -86,6 +88,7 @@ export type CFunction = {
   readonly body: CNode | null;
   readonly storage: "global" | "stack";
   readonly variadic: boolean;
+  readonly address: string | null;
   readonly pos: SrcPos;
 };
 

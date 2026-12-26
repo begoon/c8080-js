@@ -28,6 +28,12 @@ describe("parseArgs", () => {
     expect(o.cmm).toBe(true);
   });
 
+  test("-S and -G select the default calling convention", () => {
+    expect(parseArgs(["a.c"]).defaultMode).toBe("global");
+    expect(parseArgs(["-S", "a.c"]).defaultMode).toBe("stack");
+    expect(parseArgs(["-S", "-G", "a.c"]).defaultMode).toBe("global");
+  });
+
   test("-- ends option parsing", () => {
     const o = parseArgs(["--", "-Orks"]);
     expect(o.outputFormat).toBe("cpm");

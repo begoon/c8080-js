@@ -12,30 +12,50 @@ import type {
 } from "./ast.ts";
 import { Lex } from "./lex.ts";
 import { SymbolTable } from "./symbols.ts";
+import { INT, UINT, CHAR, decay, foldConst, integerLiteral, sizeOf, sizeOfExpr } from "./types.ts";
 
 const BASE_TYPE_KEYWORDS = new Set([
   "void", "char", "short", "int", "long", "signed", "unsigned", "_Bool", "float", "double",
 ]);
 
-const STORAGE_KEYWORDS = new Set(["extern", "static", "auto", "register", "__global", "__stack"]);
+const STORAGE_KEYWORDS = new Set(["extern", "static", "auto", "register", "__global", "__stack", "inline"]);
 
 const TYPE_QUAL_KEYWORDS = new Set(["const", "volatile"]);
 
+type StorageMode = "global" | "stack";
+
 type TypeSpec = {
   base: CType;
-  storage: "auto" | "extern" | "static" | "global" | "stack";
+  storage: "auto" | "extern" | "static";
+  // Explicit __global / __stack, if any.
+  mode: StorageMode | null;
+};
+
+type Declarator = { name: string; type: CType; mode: StorageMode | null };
+
+type Attributes = { address: string | null };
+
+// Struct types are completed in place, so a struct can point to itself and to
+// structs defined later.
+type MutableStruct = { kind: "struct"; name: string; fields: StructField[] | null; size: number };
+
+export type ParserOptions = {
+  // Calling convention of functions marked neither __global nor __stack.
+  readonly defaultMode?: StorageMode;
 };
 
 export class Parser {
   readonly symbols = new SymbolTable();
-  // Per-declaration link info: keyed by the function name, value is the link
-  // file path (relative) and the source file where the __link attribute was
-  // encountered. We resolve against sourceFile's dir first for c8080 semantics.
+  // Per-declaration link info: keyed by the function or variable name, value is
+  // the link file path (relative) and the source file where the __link attribute
+  // was encountered. We resolve against sourceFile's dir first for c8080 semantics.
   readonly functionLinks = new Map<string, { rel: string; sourceFile: string }>();
   private currentFunctionLocals: CVariable[] = [];
-  private lastDeclaredName: string | null = null;
+  private readonly defaultMode: StorageMode;
 
-  constructor(private readonly lex: Lex) {}
+  constructor(private readonly lex: Lex, options: ParserOptions = {}) {
+    this.defaultMode = options.defaultMode ?? "global";
+  }
 
   parseProgram(): CProgram {
     const globals: CVariable[] = [];
@@ -48,6 +68,7 @@ export class Parser {
 
   private parseTopLevel(globals: CVariable[], functions: CFunction[]): void {
     const pos = this.pos();
+    if (this.lex.ifText(";")) return;
     if (this.lex.peekIdent("typedef")) {
       this.parseTypedef();
       return;
@@ -60,91 +81,118 @@ export class Parser {
     const ts = this.parseDeclSpec();
     if (this.lex.ifText(";")) return; // bare struct/type declaration
     // First declarator — might be a function or a variable.
-    const starCount = this.parsePointers();
-    const name = this.lex.needIdent();
-
-    if (this.lex.ifText("(")) {
-      this.parseFunction(pos, ts, starCount, name, functions);
-      return;
-    }
-
-    const firstType = this.wrapArrayBounds(this.wrapPointers(ts.base, starCount));
-    this.skipTrailingAttributes();
-    let firstInit: InitializerValue | null = null;
-    if (this.lex.ifText("=")) firstInit = this.parseInitializer();
-    const firstVar: CVariable = {
-      name, type: firstType, pos,
-      storage: ts.storage === "auto" ? "global" : ts.storage,
-      address: null, linkFile: null, initializer: firstInit,
-    };
-    globals.push(firstVar);
-    this.symbols.declareVariable(firstVar);
-
-    while (this.lex.ifText(",")) {
-      const morePos = this.pos();
-      const moreStars = this.parsePointers();
-      const moreName = this.lex.needIdent();
-      const moreType = this.wrapArrayBounds(this.wrapPointers(ts.base, moreStars));
-      this.skipTrailingAttributes();
-      let moreInit: InitializerValue | null = null;
-      if (this.lex.ifText("=")) moreInit = this.parseInitializer();
-      const moreVar: CVariable = {
-        name: moreName, type: moreType, pos: morePos,
+    let varPos = pos;
+    for (let first = true; ; first = false) {
+      const d = this.parseNamedDeclarator(ts.base);
+      if (first && this.lex.ifText("(")) {
+        this.parseFunction(pos, ts, d, functions);
+        return;
+      }
+      const attributes = this.parseAttributes(d.name);
+      if (attributes.address !== null && ts.storage !== "extern") {
+        this.lex.throwHere("__address can only be used for external variables");
+      }
+      const initializer = this.lex.ifText("=") ? this.parseInitializer() : null;
+      const variable: CVariable = {
+        name: d.name, type: completeArray(d.type, initializer), pos: varPos,
         storage: ts.storage === "auto" ? "global" : ts.storage,
-        address: null, linkFile: null, initializer: moreInit,
+        address: attributes.address, linkFile: null, initializer,
       };
-      globals.push(moreVar);
-      this.symbols.declareVariable(moreVar);
+      globals.push(variable);
+      this.symbols.declareVariable(variable);
+      if (!this.lex.ifText(",")) break;
+      varPos = this.pos();
     }
     this.lex.needText(";");
   }
 
-  private wrapArrayBounds(base: CType): CType {
+  // ---------- declarators ----------
+
+  private parseNamedDeclarator(base: CType): Declarator {
+    const d = this.parseDeclarator(base);
+    if (d.name === "") this.lex.throwUnexpected("expected identifier");
+    return d;
+  }
+
+  // `*name[N]`, `(*name)(params)`, `(*name[N])(params)`, `(*name)[N]`. The name
+  // is optional, as in casts and unnamed parameters. A plain function's
+  // parameter list is left to the caller.
+  private parseDeclarator(base: CType): Declarator {
+    const { stars, mode } = this.parsePointers();
+    const type = this.wrapPointers(base, stars);
+    if (this.lex.peekText("(") && this.isPointerDeclarator()) {
+      this.lex.advance();
+      const inner = this.parsePointers();
+      const name = this.lex.ifIdent() ?? "";
+      const dims = this.parseArrayBounds();
+      this.lex.needText(")");
+      let target: CType;
+      if (this.lex.ifText("(")) {
+        const { params } = this.parseParamList();
+        target = { kind: "function", ret: type, params: params.map((p) => p.type) };
+      } else {
+        target = arrayOf(type, this.parseArrayBounds());
+      }
+      return { name, type: arrayOf(this.wrapPointers(target, inner.stars), dims), mode };
+    }
+    const name = this.lex.ifIdent() ?? "";
+    return { name, type: arrayOf(type, this.parseArrayBounds()), mode };
+  }
+
+  private isPointerDeclarator(): boolean {
+    const offset = this.lex.peekIdent("__global", 1) || this.lex.peekIdent("__stack", 1) ? 2 : 1;
+    return this.lex.peekText("*", offset);
+  }
+
+  private parseArrayBounds(): Array<number | null> {
     const dims: Array<number | null> = [];
     while (this.lex.ifText("[")) {
       let length: number | null = null;
       if (!this.lex.peekText("]")) {
-        const expr = this.parseAssign();
-        const folded = foldConstNode(expr);
-        if (folded !== null) length = Number(folded);
+        const folded = foldConst(this.parseAssign());
+        if (folded !== null) {
+          if (folded < 0n) this.lex.throwHere("size of array is negative");
+          length = Number(folded);
+        }
       }
       this.lex.needText("]");
       dims.push(length);
     }
-    // Build array types from innermost to outermost: T[a][b] ≡ array-of(array-of(T, b), a).
-    let t = base;
-    for (let i = dims.length - 1; i >= 0; i--) t = { kind: "array", of: t, length: dims[i]! };
-    return t;
+    return dims;
   }
 
   private parseTypedef(): void {
     this.lex.advance(); // consume 'typedef'
     const ts = this.parseDeclSpec();
-    const stars = this.parsePointers();
-    const name = this.lex.needIdent();
+    if (ts.storage !== "auto") this.lex.throwHere("multiple storage classes in declaration specifiers");
+    do {
+      const d = this.parseDeclarator(ts.base);
+      let type = d.type;
+      if (d.name !== "" && this.lex.ifText("(")) {
+        const { params } = this.parseParamList();
+        type = { kind: "function", ret: type, params: params.map((p) => p.type) };
+      }
+      if (d.name !== "") this.symbols.declareTypedef(d.name, type);
+    } while (this.lex.ifText(","));
     this.lex.needText(";");
-    this.symbols.declareTypedef(name, this.wrapPointers(ts.base, stars));
   }
 
-  private parseFunction(
-    pos: SrcPos, ts: TypeSpec, retStars: number, name: string, functions: CFunction[],
-  ): void {
-    const retType = this.wrapPointers(ts.base, retStars);
+  // Called after the '(' that opens the parameter list.
+  private parseFunction(pos: SrcPos, ts: TypeSpec, d: Declarator, functions: CFunction[]): void {
+    const { name } = d;
     const { params, variadic } = this.parseParamList();
-    this.lastDeclaredName = name;
-    this.skipTrailingAttributes();
-    this.lastDeclaredName = null;
+    const { address } = this.parseAttributes(name);
     const funcType: CType = {
       kind: "function",
-      ret: retType,
+      ret: d.type,
       params: params.map((p) => p.type),
     };
+    // A definition without __stack / __global inherits it from the prototype.
+    const storage = ts.mode ?? d.mode ?? this.symbols.functions.get(name)?.storage ?? this.defaultMode;
     const func: CFunction = {
       name, type: funcType, params,
       locals: [], body: null,
-      storage: ts.storage === "stack" ? "stack" : "global",
-      variadic,
-      pos,
+      storage, variadic, address, pos,
     };
 
     if (this.lex.ifText(";")) {
@@ -184,18 +232,9 @@ export class Parser {
       if (this.lex.ifText("...")) { variadic = true; break; }
       const pos = this.pos();
       const ts = this.parseDeclSpec();
-      const stars = this.parsePointers();
-      const pname = this.lex.ifIdent() ?? "";
-      // For parameters, T[N] decays to T* so we consume the brackets but ignore the size.
-      while (this.lex.ifText("[")) {
-        while (!this.lex.ifText("]")) {
-          if (this.lex.atEnd()) this.lex.throwHere("unterminated array bounds");
-          this.lex.advance();
-        }
-      }
-      const ptype = this.wrapPointers(ts.base, stars);
+      const d = this.parseDeclarator(ts.base);
       params.push({
-        name: pname, type: ptype, pos,
+        name: d.name, type: decay(d.type), pos,
         storage: "auto", address: null, linkFile: null, initializer: null,
       });
       if (!this.lex.ifText(",")) break;
@@ -208,6 +247,7 @@ export class Parser {
 
   private parseDeclSpec(): TypeSpec {
     let storage: TypeSpec["storage"] = "auto";
+    let mode: StorageMode | null = null;
     const baseParts: string[] = [];
     let typedefType: CType | null = null;
     let structType: CType | null = null;
@@ -215,10 +255,12 @@ export class Parser {
       const t = this.lex.text;
       if (this.lex.kind !== "ident") break;
       if (STORAGE_KEYWORDS.has(t)) {
-        if (t === "__global") storage = "global";
-        else if (t === "__stack") storage = "stack";
-        else if (t === "extern") storage = "extern";
-        else if (t === "static") storage = "static";
+        if (t === "__global") mode = "global";
+        else if (t === "__stack") mode = "stack";
+        else if (t === "extern" || t === "static") {
+          if (storage !== "auto" && storage !== t) this.lex.throwHere("multiple storage classes in declaration specifiers");
+          storage = t;
+        }
         this.lex.advance();
         continue;
       }
@@ -251,26 +293,29 @@ export class Parser {
       this.lex.throwUnexpected("expected a type");
     }
     const base = structType ?? typedefType ?? this.composeBaseType(baseParts);
-    return { base, storage };
+    return { base, storage, mode };
   }
 
-  private skipTrailingAttributes(): void {
+  private parseAttributes(declaredName: string): Attributes {
+    let address: string | null = null;
     for (;;) {
       if (this.lex.peekIdent("__link")) {
         const sourceFile = this.lex.fileName;
         this.lex.advance();
         this.lex.needText("(");
         if (this.lex.kind === "string2") {
-          const rel = this.lex.text.slice(1, -1);
-          if (this.lastDeclaredName !== null) {
-            this.functionLinks.set(this.lastDeclaredName, { rel, sourceFile });
-          }
+          this.functionLinks.set(declaredName, { rel: this.lex.text.slice(1, -1), sourceFile });
           this.lex.advance();
         }
         this.lex.needText(")");
         continue;
       }
-      if (this.lex.peekIdent("__attribute__") || this.lex.peekIdent("__address")) {
+      if (this.lex.peekIdent("__address")) {
+        this.lex.advance();
+        address = this.parseAddress();
+        continue;
+      }
+      if (this.lex.peekIdent("__attribute__")) {
         this.lex.advance();
         this.lex.needText("(");
         let depth = 1;
@@ -282,8 +327,25 @@ export class Parser {
         }
         continue;
       }
-      break;
+      return { address };
     }
+  }
+
+  // __address(0xF803) or __address("any EQU text").
+  private parseAddress(): string {
+    this.lex.needText("(");
+    let address: string;
+    if (this.lex.kind === "string2") {
+      address = decodeEscapes(this.lex.text);
+      if (address === "") this.lex.throwHere("__address can't be empty");
+      this.lex.advance();
+    } else {
+      const value = foldConst(this.parseAssign());
+      if (value === null || value < 0n) this.lex.throwHere("__address must be a non-negative constant");
+      address = value.toString();
+    }
+    this.lex.needText(")");
+    return address;
   }
 
   private parseEnumSpec(): void {
@@ -298,7 +360,7 @@ export class Parser {
       let value = next;
       if (this.lex.ifText("=")) {
         const expr = this.parseAssign();
-        const folded = foldConstNode(expr);
+        const folded = foldConst(expr);
         if (folded === null) this.lex.throwHere(`enum value for '${name}' is not a constant`);
         value = folded;
       }
@@ -309,38 +371,48 @@ export class Parser {
   }
 
   private parseStructRef(): CType {
+    const isUnion = this.lex.text === "union";
     this.lex.advance(); // 'struct' or 'union'
-    let name = "";
-    if (this.lex.kind === "ident" && !this.lex.peekText("{")) name = this.lex.needIdent();
+    const name = this.lex.ifIdent() ?? "";
+    const isDefinition = this.lex.ifText("{");
 
-    if (this.lex.ifText("{")) {
-      const fields: StructField[] = [];
-      let offset = 0;
-      while (!this.lex.ifText("}")) {
-        if (this.lex.atEnd()) this.lex.throwHere("unterminated struct body");
-        const fts = this.parseDeclSpec();
-        for (;;) {
-          const stars = this.parsePointers();
-          const fname = this.lex.needIdent();
-          const ftype = this.wrapArrayBounds(this.wrapPointers(fts.base, stars));
-          const size = Math.max(fieldTypeSize(ftype), 1);
-          fields.push({ name: fname, type: ftype, offset });
-          offset += size;
-          if (!this.lex.ifText(",")) break;
-        }
-        this.lex.needText(";");
+    // Reuse a tag that is still incomplete, so earlier pointers to it see the
+    // fields. A second full definition of the same tag makes a new type.
+    const prior = name === "" ? null : this.symbols.lookupStruct(name) as MutableStruct | null;
+    if (prior && !isDefinition) return prior as CType;
+    const type: MutableStruct = prior?.fields === null ? prior : { kind: "struct", name, fields: null, size: 0 };
+    if (name !== "" && type !== prior) this.symbols.declareStruct(name, type as CType);
+    if (isDefinition) this.parseStructBody(type, isUnion);
+    return type as CType;
+  }
+
+  private parseStructBody(type: MutableStruct, isUnion: boolean): void {
+    const fields: StructField[] = [];
+    let size = 0;
+    const place = (memberSize: number): number => {
+      const offset = isUnion ? 0 : size;
+      size = isUnion ? Math.max(size, memberSize) : size + memberSize;
+      return offset;
+    };
+    while (!this.lex.ifText("}")) {
+      if (this.lex.atEnd()) this.lex.throwHere("unterminated struct body");
+      if (this.lex.ifText(";")) continue;
+      const { base } = this.parseDeclSpec();
+      // Members of an unnamed struct or union belong to the enclosing one.
+      if (base.kind === "struct" && this.lex.ifText(";")) {
+        const offset = place(base.size);
+        for (const f of base.fields ?? []) fields.push({ ...f, offset: offset + f.offset });
+        continue;
       }
-      const type: CType = { kind: "struct", name, fields, size: offset };
-      if (name !== "") this.symbols.declareStruct(name, type);
-      return type;
+      do {
+        const d = this.parseNamedDeclarator(base);
+        this.parseAttributes(d.name);
+        fields.push({ name: d.name, type: d.type, offset: place(Math.max(sizeOf(d.type), 1)) });
+      } while (this.lex.ifText(","));
+      this.lex.needText(";");
     }
-
-    // Forward reference: lookup prior full definition; else stub.
-    if (name !== "") {
-      const prior = this.symbols.lookupStruct(name);
-      if (prior) return prior;
-    }
-    return { kind: "struct", name, fields: null, size: 0 };
+    type.fields = fields;
+    type.size = size;
   }
 
   private composeBaseType(parts: string[]): CType {
@@ -363,18 +435,23 @@ export class Parser {
     return { kind: "base", base: "int" };
   }
 
-  private parsePointers(): number {
-    let n = 0;
+  private parsePointers(): { stars: number; mode: StorageMode | null } {
+    let stars = 0;
+    let mode: StorageMode | null = null;
     for (;;) {
-      if (this.lex.ifText("*")) { n++; continue; }
+      if (this.lex.ifText("*")) { stars++; continue; }
       const t = this.lex.text;
-      if (this.lex.kind === "ident" && (STORAGE_KEYWORDS.has(t) || TYPE_QUAL_KEYWORDS.has(t))) {
-        this.lex.advance();
-        continue;
-      }
-      break;
+      if (this.lex.kind !== "ident" || !(STORAGE_KEYWORDS.has(t) || TYPE_QUAL_KEYWORDS.has(t))) return { stars, mode };
+      if (t === "__global") mode = "global";
+      else if (t === "__stack") mode = "stack";
+      this.lex.advance();
     }
-    return n;
+  }
+
+  // Type name without a declared identifier, as in casts and sizeof.
+  private parseTypeName(): CType {
+    const { base } = this.parseDeclSpec();
+    return this.parseDeclarator(base).type;
   }
 
   private wrapPointers(base: CType, stars: number): CType {
@@ -433,6 +510,7 @@ export class Parser {
       this.lex.advance();
       return { kind: "label", pos, name };
     }
+    if (this.lex.peekIdent("typedef")) { this.parseTypedef(); return { kind: "block", pos, stmts: [] }; }
     if (this.isDeclStart()) return this.parseLocalDecl();
     const e = this.parseExpression();
     this.lex.needText(";");
@@ -457,12 +535,10 @@ export class Parser {
     const stmts: CNode[] = [];
     for (;;) {
       const declPos = this.pos();
-      const stars = this.parsePointers();
-      const name = this.lex.needIdent();
-      const type = this.wrapArrayBounds(this.wrapPointers(ts.base, stars));
+      const { name, type } = this.parseNamedDeclarator(ts.base);
       const local: CVariable = {
         name, type, pos: declPos,
-        storage: ts.storage === "auto" ? "auto" : ts.storage,
+        storage: ts.storage,
         address: null, linkFile: null, initializer: null,
       };
       this.symbols.declareVariable(local);
@@ -740,10 +816,9 @@ export class Parser {
     }
     if (this.lex.peekText("(") && this.peekIsTypeAfterParen()) {
       this.lex.advance();
-      this.parseDeclSpec();
-      this.parsePointers();
+      const type = this.parseTypeName();
       this.lex.needText(")");
-      return this.parseUnary(); // cast ignored (type-checking comes later)
+      return { kind: "cast", pos, type, arg: this.parseUnary() };
     }
     return this.parsePostfix();
   }
@@ -756,16 +831,6 @@ export class Parser {
     if (TYPE_QUAL_KEYWORDS.has(name)) return true;
     if (name === "struct" || name === "union" || name === "enum") return true;
     if (this.symbols.hasTypedef(name)) return true;
-    return false;
-  }
-
-  private isTypeStart(): boolean {
-    const t = this.lex.text;
-    if (this.lex.kind !== "ident") return false;
-    if (BASE_TYPE_KEYWORDS.has(t)) return true;
-    if (TYPE_QUAL_KEYWORDS.has(t)) return true;
-    if (t === "struct" || t === "union" || t === "enum") return true;
-    if (this.symbols.hasTypedef(t)) return true;
     return false;
   }
 
@@ -810,24 +875,24 @@ export class Parser {
   private parsePrimary(): CNode {
     const pos = this.pos();
     if (this.lex.kind === "integer") {
-      const value = this.lex.token.integer ?? 0n;
+      const { text, integer = 0n, suffix = "" } = this.lex.token;
+      const literal = integerLiteral(text, integer, suffix);
+      if (literal === null) this.lex.throwHere(`invalid suffix "${suffix}" on integer constant`);
       this.lex.advance();
-      return { kind: "const", pos, type: { kind: "base", base: "int" }, value };
+      return { kind: "const", pos, ...literal };
     }
     if (this.lex.kind === "string2") {
-      let raw = decodeStringLiteral(this.lex.text);
-      this.lex.advance();
+      let value = "";
       while (this.lex.kind === "string2") {
-        raw += decodeStringLiteral(this.lex.text);
+        value += decodeEscapes(this.lex.text);
         this.lex.advance();
       }
-      return { kind: "const", pos, type: { kind: "pointer", to: { kind: "base", base: "char" } }, value: raw };
+      return { kind: "const", pos, type: { kind: "pointer", to: CHAR }, value };
     }
     if (this.lex.kind === "string1") {
-      const text = this.lex.text;
+      const value = BigInt(decodeEscapes(this.lex.text).charCodeAt(0) || 0);
       this.lex.advance();
-      const value = decodeCharLiteral(text);
-      return { kind: "const", pos, type: { kind: "base", base: "int" }, value };
+      return { kind: "const", pos, type: INT, value };
     }
     if (this.lex.ifText("(")) {
       const e = this.parseExpressionWithComma();
@@ -836,31 +901,22 @@ export class Parser {
     }
     if (this.lex.peekIdent("sizeof")) {
       this.lex.advance();
-      let size = 2;
-      if (this.lex.ifText("(")) {
-        if (this.isTypeStart()) {
-          const ts = this.parseDeclSpec();
-          const stars = this.parsePointers();
-          let t = this.wrapPointers(ts.base, stars);
-          t = this.wrapArrayBounds(t);
-          size = Math.max(fieldTypeSize(t), 1);
-        } else {
-          const inner = this.parseExpressionWithComma();
-          size = sizeofExpr(inner);
-        }
+      let size: number;
+      if (this.lex.peekText("(") && this.peekIsTypeAfterParen()) {
+        this.lex.advance();
+        size = Math.max(sizeOf(this.parseTypeName()), 1);
         this.lex.needText(")");
       } else {
-        const inner = this.parseUnary();
-        size = sizeofExpr(inner);
+        size = sizeOfExpr(this.parseUnary());
       }
-      return { kind: "const", pos, type: { kind: "base", base: "uint" }, value: BigInt(size) };
+      return { kind: "const", pos, type: UINT, value: BigInt(size) };
     }
     if (this.lex.kind === "ident") {
       const name = this.lex.text;
       this.lex.advance();
       const enumValue = this.symbols.lookupEnumConstant(name);
       if (enumValue !== null) {
-        return { kind: "const", pos, type: { kind: "base", base: "int" }, value: enumValue };
+        return { kind: "const", pos, type: INT, value: enumValue };
       }
       const resolved = this.symbols.lookupVariable(name);
       return { kind: "var", pos, name, resolved };
@@ -875,62 +931,17 @@ export class Parser {
   }
 }
 
-function sizeofExpr(n: CNode): number {
-  if (n.kind === "var" && n.resolved) return Math.max(fieldTypeSize(n.resolved.type), 1);
-  if (n.kind === "const" && typeof n.value === "string") return n.value.length + 1;
-  if (n.kind === "const") return 2; // default int-like
-  return 2;
+// T[a][b] ≡ array-of(array-of(T, b), a).
+function arrayOf(base: CType, dims: ReadonlyArray<number | null>): CType {
+  return dims.reduceRight<CType>((of, length) => ({ kind: "array", of, length }), base);
 }
 
-function fieldTypeSize(t: CType): number {
-  if (t.kind === "base") {
-    switch (t.base) {
-      case "char": case "schar": case "uchar": case "bool": return 1;
-      case "short": case "ushort": case "int": case "uint": return 2;
-      case "long": case "ulong": return 4;
-      case "llong": case "ullong": return 8;
-      case "float": return 4;
-      case "double": return 8;
-      case "void": return 0;
-    }
-  }
-  if (t.kind === "pointer") return 2;
-  if (t.kind === "array") return fieldTypeSize(t.of) * (t.length ?? 0);
-  if (t.kind === "struct") return t.size;
-  return 0;
-}
-
-function foldConstNode(n: CNode): bigint | null {
-  if (n.kind === "const") return typeof n.value === "bigint" ? n.value : null;
-  if (n.kind === "unary") {
-    const v = foldConstNode(n.arg);
-    if (v === null) return null;
-    switch (n.op) {
-      case "neg": return -v;
-      case "not": return v === 0n ? 1n : 0n;
-      case "bnot": return ~v;
-      default: return null;
-    }
-  }
-  if (n.kind === "binary") {
-    const l = foldConstNode(n.lhs);
-    const r = foldConstNode(n.rhs);
-    if (l === null || r === null) return null;
-    switch (n.op) {
-      case "add": return l + r;
-      case "sub": return l - r;
-      case "mul": return l * r;
-      case "div": return r === 0n ? null : l / r;
-      case "mod": return r === 0n ? null : l % r;
-      case "shl": return l << r;
-      case "shr": return l >> r;
-      case "and": return l & r;
-      case "or":  return l | r;
-      case "xor": return l ^ r;
-      default: return null;
-    }
-  }
-  return null;
+// `int a[] = {1, 2}` and `char s[] = "ab"` take their length from the initializer.
+function completeArray(type: CType, init: InitializerValue | null): CType {
+  if (type.kind !== "array" || type.length !== null || init === null) return type;
+  if (init.kind === "list") return { ...type, length: init.items.length };
+  const e = init.expr;
+  return e.kind === "const" && typeof e.value === "string" ? { ...type, length: e.value.length + 1 } : type;
 }
 
 const COMPOUND_ASSIGN: Array<[string, BinaryOp]> = [
@@ -944,71 +955,15 @@ const UNARY_OPS: Array<[string, UnaryOp]> = [
   ["*", "deref"], ["&", "addr"],
 ];
 
-function decodeStringLiteral(text: string): string {
-  // text includes the surrounding double quotes.
-  const inner = text.slice(1, -1);
-  let out = "";
-  for (let i = 0; i < inner.length; i++) {
-    const c = inner[i]!;
-    if (c !== "\\" || i + 1 >= inner.length) { out += c; continue; }
-    const esc = inner[++i]!;
-    switch (esc) {
-      case "n": out += "\n"; break;
-      case "r": out += "\r"; break;
-      case "t": out += "\t"; break;
-      case "0": out += "\0"; break;
-      case "\\": out += "\\"; break;
-      case "'": out += "'"; break;
-      case '"': out += '"'; break;
-      case "a": out += "\x07"; break;
-      case "b": out += "\b"; break;
-      case "f": out += "\f"; break;
-      case "v": out += "\v"; break;
-      case "x": {
-        let hex = "";
-        while (i + 1 < inner.length && /[0-9a-fA-F]/.test(inner[i + 1]!)) hex += inner[++i];
-        out += String.fromCharCode(parseInt(hex, 16));
-        break;
-      }
-      default:
-        if (esc >= "0" && esc <= "7") {
-          let oct = esc;
-          while (i + 1 < inner.length && inner[i + 1]! >= "0" && inner[i + 1]! <= "7" && oct.length < 3) oct += inner[++i];
-          out += String.fromCharCode(parseInt(oct, 8));
-        } else {
-          out += esc;
-        }
-    }
-  }
-  return out;
-}
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  a: "\x07", b: "\b", e: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+};
 
-function decodeCharLiteral(text: string): bigint {
-  // text includes the surrounding single quotes.
-  const inner = text.slice(1, -1);
-  if (inner.length === 0) return 0n;
-  if (inner[0] === "\\" && inner.length >= 2) {
-    const esc = inner[1]!;
-    switch (esc) {
-      case "n": return 10n;
-      case "r": return 13n;
-      case "t": return 9n;
-      case "0": return 0n;
-      case "\\": return 92n;
-      case "'": return 39n;
-      case '"': return 34n;
-      case "a": return 7n;
-      case "b": return 8n;
-      case "f": return 12n;
-      case "v": return 11n;
-      case "x": {
-        const hex = inner.slice(2);
-        return BigInt("0x" + hex);
-      }
-      default:
-        if (esc >= "0" && esc <= "7") return BigInt("0o" + inner.slice(1));
-        return BigInt(esc.charCodeAt(0));
-    }
-  }
-  return BigInt(inner.charCodeAt(0));
+// Contents of a string or character literal; `text` includes the quotes.
+function decodeEscapes(text: string): string {
+  return text.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|([^]))/g, (_, hex, octal, char) => {
+    if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16));
+    if (octal !== undefined) return String.fromCharCode(parseInt(octal, 8));
+    return SIMPLE_ESCAPES[char] ?? char;
+  });
 }

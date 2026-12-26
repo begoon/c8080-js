@@ -57,6 +57,19 @@ describe("tokenizer — basics", () => {
     expect(floats).toEqual([1.0, 3.14, 100, 0.0015, 2]);
   });
 
+  test("numbers keep their suffix, valid or not", () => {
+    const scan = (src: string): string[] => {
+      const t = new Tokenizer(src, "<test>");
+      t.next();
+      return [t.kind, t.tokenText, t.tokenSuffix];
+    };
+    expect(scan("10UL")).toEqual(["integer", "10UL", "UL"]);
+    expect(scan("0x1Fu")).toEqual(["integer", "0x1Fu", "u"]);
+    expect(scan("1.5f")).toEqual(["float", "1.5f", "f"]);
+    expect(scan("0.5")).toEqual(["float", "0.5", ""]);
+    expect(scan("0F818h")).toEqual(["integer", "0F818h", "F818h"]); // Intel hex in inline asm
+  });
+
   test("strings single and double", () => {
     const t = tokenize(`'a' "hello" "with \\"escape"`);
     expect(t[0]).toMatchObject({ kind: "string1", text: "'a'" });

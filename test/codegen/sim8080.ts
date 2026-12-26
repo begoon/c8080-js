@@ -54,6 +54,7 @@ class Cpu {
       case 0xFA: { const a = this.fetchWord(); if (this.sf) this.pc = a; return true; }
       case 0xF2: { const a = this.fetchWord(); if (!this.sf) this.pc = a; return true; }
       case 0xCD: { const a = this.fetchWord(); this.pushWord(this.pc); this.pc = a; return true; }
+      case 0xFC: { const a = this.fetchWord(); if (this.sf) { this.pushWord(this.pc); this.pc = a; } return true; } // CM
       case 0xC9: this.pc = this.popWord(); return true;
       case 0x21: this.l = this.fetch(); this.h = this.fetch(); return true;
       case 0x11: this.e = this.fetch(); this.d = this.fetch(); return true;
