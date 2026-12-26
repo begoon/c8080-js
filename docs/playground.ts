@@ -46,7 +46,7 @@ function compile(source: string): Result {
     const pp = new Preprocessor({ fs });
     pp.openFile("/a.c");
     const program = new Parser(new Lex(pp)).parseProgram();
-    const { asm: asmSource, warnings: compileWarnings } = compileProgram(program, { org: PLAYGROUND_ORG });
+    const { asm: asmSource, warnings: compileWarnings } = compileProgram(program, { org: PLAYGROUND_ORG, target: "rk86" });
     const warnings = [...pp.warnings, ...compileWarnings];
     let bytes: Uint8Array | null = null;
     let rkStart = 0;

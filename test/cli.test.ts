@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseArgs } from "../src/cli.ts";
+import { formatTarget, parseArgs } from "../src/cli.ts";
 
 describe("parseArgs", () => {
   test("defaults", () => {
@@ -38,6 +38,11 @@ describe("parseArgs", () => {
     const o = parseArgs(["--", "-Orks"]);
     expect(o.outputFormat).toBe("cpm");
     expect(o.sources).toEqual(["-Orks"]);
+  });
+
+  test("Radio-86RK formats target the monitor", () => {
+    for (const f of ["rk", "rkr", "pki", "gam"] as const) expect(formatTarget(f)).toBe("rk86");
+    for (const f of ["cpm", "iskra1080", "bin", "rks"] as const) expect(formatTarget(f)).toBe("cpm");
   });
 
   test("unknown option throws", () => {

@@ -10,18 +10,31 @@ export type CompileResult = {
   readonly warnings: readonly string[];
 };
 
-export function compileProgram(p: CProgram, options: { org?: number } = {}): CompileResult {
+// The system a program runs on: it decides where the built-in putchar / puts
+// print and where a return from main goes.
+export type Target = "cpm" | "rk86";
+
+export function compileProgram(
+  p: CProgram, options: { org?: number; target?: Target } = {},
+): CompileResult {
   p = linkBuiltins(p);
   const out = new Emitter();
   const warnings: string[] = [];
   const org = options.org ?? 0x0100;
+  const rk86 = options.target === "rk86";
 
   out.directive(`ORG ${toHex(org)}`);
   out.blank();
 
   const hasMain = p.functions.some((f) => f.name === "main" && f.body !== null);
   if (hasMain) {
-    out.instruction("JMP", "main");
+    if (rk86) {
+      // Programs are entered without a return address on the stack.
+      out.instruction("CALL", "main");
+      out.instruction("JMP", "0F86Ch");
+    } else {
+      out.instruction("JMP", "main");
+    }
     out.blank();
   }
 
@@ -36,7 +49,8 @@ export function compileProgram(p: CProgram, options: { org?: number } = {}): Com
   }
 
   for (const name of collectReferencedNames({ functions: [], globals: p.globals })) out.noteReference(name);
-  out.emitRuntimeHelpers(userFuncNames);
+  const helpers = rk86 ? { ...RUNTIME_HELPERS, ...RK86_CONSOLE_HELPERS } : RUNTIME_HELPERS;
+  out.emitRuntimeHelpers(userFuncNames, helpers);
   out.emitStaticStack();
   out.emitGlobalsStorage();
   out.directive("END");
@@ -994,11 +1008,11 @@ class Emitter {
   }
   findFunction(name: string): CFunction | undefined { return this.declaredFunctions.get(name); }
 
-  emitRuntimeHelpers(userDefined: ReadonlySet<string>): void {
+  emitRuntimeHelpers(userDefined: ReadonlySet<string>, helpers: Readonly<Record<string, string>>): void {
     // Helpers can call other helpers; the set grows while it is iterated.
     for (const name of this.references) {
       if (userDefined.has(name)) continue;
-      const helper = RUNTIME_HELPERS[name];
+      const helper = helpers[name];
       if (!helper) continue;
       for (const [, callee] of helper.matchAll(/CALL\s+(__o_\w+)/g)) this.noteReference(callee!);
       this.blank();
@@ -1261,6 +1275,40 @@ puts:
 
 __rt_puts_p:
     DS    2
+`,
+};
+
+// The monitor's 0F809h prints C and only moves the cursor down on LF, so a
+// newline goes out as CR LF.
+const RK86_CONSOLE_HELPERS: Record<string, string> = {
+  __o_rk86_putc: `
+__o_rk86_putc:
+    PUSH  H
+    CPI   10
+    JNZ   .Lrk86putc
+    MVI   C,13
+    CALL  0F809h
+    MVI   A,10
+.Lrk86putc:
+    MOV   C,A
+    CALL  0F809h
+    POP   H
+    RET
+`,
+  putchar: `
+putchar:
+    MOV   A,L
+    CALL  __o_rk86_putc
+    RET
+`,
+  puts: `
+puts:
+    MOV   A,M
+    ORA   A
+    RZ
+    CALL  __o_rk86_putc
+    INX   H
+    JMP   puts
 `,
 };
 

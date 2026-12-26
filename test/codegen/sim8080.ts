@@ -206,10 +206,18 @@ export function simulate(binary: Uint8Array, entry = 0x0100, maxSteps = 200_000)
 
   const outputBytes: number[] = [];
   let steps = 0;
-  while (cpu.pc !== sentinel) {
+  // 0F86Ch: back to the Radio-86RK monitor prompt.
+  while (cpu.pc !== sentinel && cpu.pc !== 0xf86c) {
     // CP/M BDOS trap at 0x0005.
     if (cpu.pc === 0x0005) {
       bdosCall(cpu, outputBytes);
+      cpu.pc = cpu.popWord();
+      steps++;
+      continue;
+    }
+    // Radio-86RK monitor: print the character in C.
+    if (cpu.pc === 0xf809) {
+      outputBytes.push(cpu.c);
       cpu.pc = cpu.popWord();
       steps++;
       continue;

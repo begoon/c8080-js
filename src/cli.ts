@@ -1,3 +1,5 @@
+import type { Target } from "./codegen/i8080/compile.ts";
+
 export type OutputFormat =
   | "cpm"
   | "iskra1080"
@@ -96,5 +98,13 @@ export function formatExtension(fmt: OutputFormat): string {
     case "rkr": return "rkr";
     case "pki": return "pki";
     case "gam": return "gam";
+  }
+}
+
+// Radio-86RK has no BDOS: its tape formats use the monitor.
+export function formatTarget(fmt: OutputFormat): Target {
+  switch (fmt) {
+    case "rk": case "rkr": case "pki": case "gam": return "rk86";
+    default: return "cpm";
   }
 }

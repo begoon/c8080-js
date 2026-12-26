@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs, formatExtension } from "../src/cli.ts";
+import { parseArgs, formatExtension, formatTarget } from "../src/cli.ts";
 import { NodeFileSystem } from "../src/frontend/node-fs.ts";
 import { Preprocessor } from "../src/frontend/preprocessor.ts";
 import { Lex } from "../src/frontend/lex.ts";
@@ -123,7 +123,9 @@ async function main(): Promise<number> {
     // CP/M + Iskra expect code at ORG 0x0100 (TPA). All other formats (bare
     // bin, rks, and the RK86 tape envelopes) use ORG 0.
     const org = opts.outputFormat === "cpm" || opts.outputFormat === "iskra1080" ? 0x0100 : 0;
-    const { asm: asmSource, warnings: compileWarnings } = compileProgram(finalProgram, { org });
+    const { asm: asmSource, warnings: compileWarnings } = compileProgram(finalProgram, {
+      org, target: formatTarget(opts.outputFormat),
+    });
     warnings.push(...compileWarnings);
     for (const w of warnings) console.error(`warning: ${w}`);
 

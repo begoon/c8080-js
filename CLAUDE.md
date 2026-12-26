@@ -86,6 +86,12 @@ use the `asm8080` JS API (`asm()`, `AsmError`, `wrapRk86File`).
   `__va_args[]` word array before CALL; declared params still follow
   the `__global` convention. Mini printf / sprintf use this.
 
+- **Target.** Built-in `putchar` / `puts` call BDOS by default and the
+  Radio-86RK monitor (`0F809h`, LF sent as CR LF) with
+  `compileProgram(..., { target: "rk86" })`: the playground and the
+  `rk` / `rkr` / `pki` / `gam` formats. There a return from `main` jumps to
+  the monitor prompt (`0F86Ch`). `rks` (Specialist) still gets BDOS.
+
 ## Divergences from upstream c8080
 
 Record any new divergence here so the reason survives refactors.
