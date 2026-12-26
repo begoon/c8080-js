@@ -8,6 +8,7 @@ import { Lex } from "../src/frontend/lex.ts";
 import { Parser } from "../src/frontend/parser.ts";
 import { asm as assemble, AsmError, wrapRk86File } from "asm8080";
 import { wrapRks } from "../src/formats/rks.ts";
+import { highlightAsm, highlightC } from "./highlight.ts";
 
 type Result = {
   asm: string;
@@ -180,6 +181,18 @@ function newHandoffId(): string {
 async function init(): Promise<void> {
   const srcEl = document.getElementById("source") as HTMLTextAreaElement;
   const asmEl = document.getElementById("asm") as HTMLPreElement;
+  const colorsElement = (document.getElementById("source-colors") as HTMLPreElement).firstElementChild as HTMLElement;
+
+  // The editor is transparent over a coloured copy of its text, which
+  // follows its scrolling.
+  const follow = (): void => {
+    colorsElement.style.transform = `translate(${-srcEl.scrollLeft}px, ${-srcEl.scrollTop}px)`;
+  };
+  const paint = (): void => {
+    colorsElement.innerHTML = highlightC(srcEl.value) + "\n";
+    follow();
+  };
+  srcEl.addEventListener("scroll", follow);
   const errEl = document.getElementById("error") as HTMLDivElement;
   const statusEl = document.getElementById("status") as HTMLDivElement;
   const bytesEl = document.getElementById("bytes") as HTMLPreElement;
@@ -228,6 +241,7 @@ async function init(): Promise<void> {
     const fresh = await fetchInitialSource();
     srcEl.value = fresh;
     localStorage.setItem(STORAGE_KEY, fresh);
+    paint();
     run();
     srcEl.focus();
   });
@@ -301,7 +315,8 @@ async function init(): Promise<void> {
     const result = compile(srcEl.value);
     const t1 = performance.now();
     latest = result;
-    asmEl.textContent = result.asm || "(no output)";
+    if (result.asm) asmEl.innerHTML = highlightAsm(result.asm);
+    else asmEl.textContent = "(no output)";
     if (result.error) {
       errEl.textContent = result.error;
       errEl.hidden = false;
@@ -326,7 +341,11 @@ async function init(): Promise<void> {
   };
 
   const debouncedRun = debounce(run, 150);
-  srcEl.addEventListener("input", debouncedRun);
+  srcEl.addEventListener("input", () => {
+    paint();
+    debouncedRun();
+  });
+  paint();
   run();
 }
 
