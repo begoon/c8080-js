@@ -9,5 +9,5 @@
 // Example (same-origin mirror at /emu/):
 //   window.c8080EmulatorUrl = "../emu/";
 //
-// Leave commented out to target the public rk86.ru/beta emulator.
+// Leave commented out to target the public rk86.ru emulator.
 // window.c8080EmulatorUrl = "../";

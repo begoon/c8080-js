@@ -5606,7 +5606,7 @@ function toBase64(bytes) {
     s += String.fromCharCode(bytes[i]);
   return btoa(s);
 }
-var EMULATOR_URL_DEFAULT = "https://rk86.ru/beta/index.html";
+var EMULATOR_URL_DEFAULT = "https://rk86.ru/index.html";
 var EMULATOR_URL = window.c8080EmulatorUrl ?? EMULATOR_URL_DEFAULT;
 var HANDOFF_PREFIX = "c8080-handoff:";
 var HANDOFF_TTL_MS = 60 * 60 * 1000;

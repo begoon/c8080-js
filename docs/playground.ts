@@ -138,10 +138,10 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
-// Emulator URL defaults to the public rk86.ru beta. A same-origin embed can
+// Emulator URL defaults to the public rk86.ru. A same-origin embed can
 // override this with `window.c8080EmulatorUrl = "../"` in conf.js (loaded
 // before playground.js).
-const EMULATOR_URL_DEFAULT = "https://rk86.ru/beta/index.html";
+const EMULATOR_URL_DEFAULT = "https://rk86.ru/index.html";
 const EMULATOR_URL =
   (window as unknown as { c8080EmulatorUrl?: string }).c8080EmulatorUrl ?? EMULATOR_URL_DEFAULT;
 
