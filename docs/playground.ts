@@ -8,6 +8,7 @@ import { Lex } from "../src/frontend/lex.ts";
 import { Parser } from "../src/frontend/parser.ts";
 import { asm as assemble, AsmError, wrapRk86File } from "asm8080";
 import { wrapRks } from "../src/formats/rks.ts";
+import { assemblerErrorLine, compilerErrorLine } from "./error-line.ts";
 import { highlightAsm, highlightC } from "./highlight.ts";
 
 type Result = {
@@ -17,6 +18,7 @@ type Result = {
   rkStart: number;
   rkEnd: number;
   error: string | null;
+  errorLine: number | null;
 };
 
 // Fallback when initial.c isn't reachable (e.g. offline, or the playground
@@ -42,9 +44,8 @@ async function fetchInitialSource(): Promise<string> {
 const PLAYGROUND_ORG = 0;
 
 function compile(source: string): Result {
+  const pp = new Preprocessor({ fs: new MemoryFileSystem({ "/a.c": source }) });
   try {
-    const fs = new MemoryFileSystem({ "/a.c": source });
-    const pp = new Preprocessor({ fs });
     pp.openFile("/a.c");
     const program = new Parser(new Lex(pp)).parseProgram();
     const { asm: asmSource, warnings: compileWarnings } = compileProgram(program, { org: PLAYGROUND_ORG, target: "rk86" });
@@ -66,9 +67,9 @@ function compile(source: string): Result {
       const msg = e instanceof AsmError
         ? `asm8080 ${e.line}:${e.column}: ${e.message}`
         : (e as Error).message;
-      return { asm: asmSource, warnings, bytes: null, rkStart: 0, rkEnd: 0, error: msg };
+      return { asm: asmSource, warnings, bytes: null, rkStart: 0, rkEnd: 0, error: msg, errorLine: assemblerErrorLine(source, "/a.c", program, e) };
     }
-    return { asm: asmSource, warnings, bytes, rkStart, rkEnd, error: null };
+    return { asm: asmSource, warnings, bytes, rkStart, rkEnd, error: null, errorLine: null };
   } catch (e) {
     return {
       asm: "",
@@ -77,6 +78,7 @@ function compile(source: string): Result {
       rkStart: 0,
       rkEnd: 0,
       error: (e as Error).message,
+      errorLine: compilerErrorLine(source, "/a.c", pp, e),
     };
   }
 }
@@ -183,10 +185,13 @@ async function init(): Promise<void> {
   const asmEl = document.getElementById("asm") as HTMLPreElement;
   const colorsElement = (document.getElementById("source-colors") as HTMLPreElement).firstElementChild as HTMLElement;
 
+  const errorLineElement = document.getElementById("error-line") as HTMLDivElement;
+
   // The editor is transparent over a coloured copy of its text, which
   // follows its scrolling.
   const follow = (): void => {
     colorsElement.style.transform = `translate(${-srcEl.scrollLeft}px, ${-srcEl.scrollTop}px)`;
+    errorLineElement.style.transform = `translateY(${-srcEl.scrollTop}px)`;
   };
   const paint = (): void => {
     colorsElement.innerHTML = highlightC(srcEl.value) + "\n";
@@ -317,6 +322,8 @@ async function init(): Promise<void> {
     latest = result;
     if (result.asm) asmEl.innerHTML = highlightAsm(result.asm);
     else asmEl.textContent = "(no output)";
+    errorLineElement.hidden = result.errorLine === null;
+    errorLineElement.style.setProperty("--line", String(result.errorLine ?? 1));
     if (result.error) {
       errEl.textContent = result.error;
       errEl.hidden = false;

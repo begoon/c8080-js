@@ -215,6 +215,12 @@ export class Preprocessor {
     return tokens;
   }
 
+  // The line reached in the main file, also while in a macro; null at its end.
+  get fileLine(): number | null {
+    const t = this.frames[0]?.tokenizer;
+    return t ? t.tokenLine || t.line : null;
+  }
+
   private top(): Frame {
     const f = this.frames[this.frames.length - 1];
     if (!f) throw new Error("preprocessor: no active frame");
