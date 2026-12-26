@@ -55,7 +55,8 @@ just test          # bun test + tsc --noEmit — CI runs exactly this
 just build         # bun build → dist/c8080.js (published binary)
 just build-playground
 just serve-playground  # http://localhost:8733
-just publish [patch|minor|major]   # bumps + npm publish + tag push
+just bump [patch|minor|major]   # sets the version in package.json
+just tag           # pushes vX.Y.Z; CI publishes to npm (see RELEASING.md)
 ```
 
 The CLI is published to npm as `c8080` and works on plain Node (no Bun
