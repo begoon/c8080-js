@@ -1,6 +1,6 @@
 {
   "name": "c8080",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "C compiler for Intel 8080 / КР580ВМ80А — TypeScript port of Aleksey Morozov's c8080",
   "repository": {
     "type": "git",
