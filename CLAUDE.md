@@ -30,6 +30,7 @@ src/
     check.ts              errors for C that would compile into wrong code:
                           struct arguments, recursion in __global functions
                           (a warning if only possible through a pointer)
+    check-long-long.ts    warnings where 32 bits are not enough for long long
     initializer.ts        brace elision, array lengths, element offsets
     walk.ts               AST traversal, referenced-name collection
     ast.ts                CNode / CType / CVariable / CFunction
@@ -143,7 +144,7 @@ Record any new divergence here so the reason survives refactors.
 - Variadic args over 16 words (fixed `__va_args[16]`) are a warning
 - Struct pass-by-value / return-by-value in function signatures (a
   struct parameter or argument is an error)
-- `long long` is stored in 8 bytes but computed in 32 bits; `float` and
+- `long long` is stored in 8 bytes but computed in 32 bits, with a warning; `float` and
   `double` are not supported
 - `-Oi1080` lacks the 22-byte `ISKRA1080` header (MANUAL.md §14)
 - Uninitialized globals are zero, but the zeros are stored in the file:

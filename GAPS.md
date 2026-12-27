@@ -1,13 +1,8 @@
 # Known gaps
 
 What the compiler does not do yet, or does differently from C. Each entry was
-checked by running a program (2026-12-27, after version 0.4.0), unless it says
-otherwise. The most harmful come first.
-
-## Wrong result without a warning
-
-- **`long long` arithmetic.** Stored in 8 bytes, computed in 32 bits:
-  `long long a = 4294967296; a != 0` is false.
+checked by running a program (2026-12-27, after version 0.4.1), unless it says
+otherwise.
 
 ## Not supported
 
@@ -21,13 +16,17 @@ otherwise. The most harmful come first.
 - **Recursion of `__global` functions through a pointer.** Overwrites their
   parameters and locals. The compiler only warns, because it cannot know which
   function a pointer calls. `__stack` functions (or `-S`) work.
+- **`long long` in 64 bits.** Stored in 8 bytes, computed in 32 bits. A warning
+  names the first such operation and every constant that does not fit. There is
+  none where only the low 32 bits of the result are used.
 - **Structs returned by value.** Warning `cannot take address of call`.
 - **`float` and `double`.** The types are accepted, but the values are treated
   as 16-bit integers, and a literal such as `1.5` is a syntax error.
 - **Calls by pointer with more than one argument.** Warning; the other
   arguments belong to slots of a callee that is not known at the call.
 - **`printf` formats.** Only `%d`, `%s`, `%c`, `%%`, and `%ld` / `%lu` when a
-  `long` is passed. `%u`, `%x`, widths and the rest are printed as they are.
+  `long` is passed. `%u`, `%x`, widths and the rest are printed as they are,
+  without a warning.
 - **Variadic arguments over 16 words.** Warning; a `long` takes two words.
 - **CMM.** `-m` is an error; `CMM.md` describes the language.
 

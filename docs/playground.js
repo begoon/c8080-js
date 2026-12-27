@@ -105,6 +105,7 @@ class Lex {
 // src/frontend/types.ts
 var INT = { kind: "base", base: "int" };
 var UINT = { kind: "base", base: "uint" };
+var ULONG = { kind: "base", base: "ulong" };
 var CHAR = { kind: "base", base: "char" };
 var BASE_SIZES = {
   void: 0,
@@ -177,6 +178,34 @@ function commonType(a, b) {
   if (y.kind !== "base")
     return y;
   return RANK.indexOf(x.base) >= RANK.indexOf(y.base) ? x : y;
+}
+function operandType(op, lhs, rhs) {
+  if (op === "shl" || op === "shr")
+    return promote(exprType(lhs));
+  const common = commonType(exprType(lhs), exprType(rhs));
+  if (!isWideType(common))
+    return common;
+  const areUnsigned = (bits) => isUnsignedValue(lhs, bits) && isUnsignedValue(rhs, bits);
+  if (isCompare(op) && areUnsigned(16))
+    return UINT;
+  return (isCompare(op) || op === "div" || op === "mod") && areUnsigned(32) ? ULONG : common;
+}
+function isUnsignedValue(n, bits) {
+  const value = foldConst(n);
+  if (value !== null)
+    return value === BigInt.asUintN(bits, value);
+  const type = exprType(n);
+  return isUnsignedType(type) && sizeOf(type) * 8 <= bits;
+}
+function isCompare(op) {
+  return op === "eq" || op === "ne" || op === "lt" || op === "le" || op === "gt" || op === "ge";
+}
+function keepsLowBits(op, rhs, bits) {
+  if (op === "shl") {
+    const count = foldConst(rhs);
+    return count !== null && count >= 0n && count < bits;
+  }
+  return op === "add" || op === "sub" || op === "mul" || op === "and" || op === "or" || op === "xor";
 }
 function findField(struct, name) {
   return struct.fields?.find((f) => f.name === name) ?? null;
@@ -687,6 +716,106 @@ function initializerLeaves(type, init, offset = 0) {
   }
   return [];
 }
+
+// src/frontend/check-long-long.ts
+function longLongWarnings(program) {
+  const constants = [];
+  const operations = [];
+  const visit = (n, low, f) => {
+    const go = (child, childLow = false) => visit(child, childLow, f);
+    const type = exprType(n);
+    const value = foldConst(n);
+    if (value !== null) {
+      if (!low && isLongLong(type) && value !== wrapTo32(value, type)) {
+        constants.push(`${at(n.pos)}: ${value} does not fit in the 32 bits in which long long is computed`);
+      }
+      return;
+    }
+    switch (n.kind) {
+      case "cast":
+        go(n.arg, keepsOnlyLow(n.type) || isLongLong(n.type) && low);
+        return;
+      case "assign":
+        go(n.target);
+        go(n.value, keepsOnlyLow(type));
+        return;
+      case "init":
+        visitInitializer(n.variable.type, n.value, f);
+        return;
+      case "return": {
+        const returned = f?.type.kind === "function" ? f.type.ret : f?.type;
+        if (n.value)
+          go(n.value, returned !== undefined && keepsOnlyLow(returned));
+        return;
+      }
+      case "call": {
+        const params = calledFunctionType(n.target)?.params ?? [];
+        go(n.target);
+        n.args.forEach((arg, i) => go(arg, params[i] !== undefined && keepsOnlyLow(params[i])));
+        return;
+      }
+      case "ternary":
+        go(n.cond);
+        go(n.then, low);
+        go(n.else, low);
+        return;
+      case "unary": {
+        const lowOperand = low && (n.op === "neg" || n.op === "bnot");
+        const changes = n.op !== "addr" && n.op !== "deref" && n.op !== "not";
+        if (changes && isLongLong(type) && !lowOperand)
+          operations.push(n.pos);
+        go(n.arg, lowOperand);
+        return;
+      }
+      case "binary":
+      case "compound": {
+        const [lhs, rhs] = n.kind === "binary" ? [n.lhs, n.rhs] : [n.target, n.value];
+        if (n.op === "comma" || n.op === "logand" || n.op === "logor") {
+          go(lhs);
+          go(rhs, low && n.op === "comma");
+          return;
+        }
+        const operands = operandType(n.op, lhs, rhs);
+        const resultLow = n.kind === "binary" ? low : keepsOnlyLow(type);
+        const shift = n.op === "shl" || n.op === "shr";
+        const lowOperands = isLongLong(operands) ? resultLow && keepsLowBits(n.op, rhs, 32) : true;
+        const wideResult = isLongLong(type) && !resultLow;
+        if (!lowOperands || wideResult && !shift && !isLongLong(operands))
+          operations.push(n.pos);
+        go(lhs, lowOperands);
+        go(rhs, lowOperands && !shift);
+        return;
+      }
+      default:
+        childNodes(n).forEach((child) => go(child));
+    }
+  };
+  const visitInitializer = (type, init, f) => {
+    for (const leaf of initializerLeaves(type, init))
+      visit(leaf.expr, keepsOnlyLow(leaf.type), f);
+  };
+  for (const g of program.globals)
+    if (g.initializer)
+      visitInitializer(g.type, g.initializer, null);
+  for (const f of program.functions)
+    if (f.body)
+      visit(f.body, false, f);
+  const [first, ...rest] = operations;
+  if (!first)
+    return constants;
+  const more = rest.length > 0 ? ` (and in ${rest.length} more ${rest.length > 1 ? "places" : "place"})` : "";
+  return [...constants, `${at(first)}: long long is computed in 32 bits, larger results are wrong${more}`];
+}
+function isLongLong(t) {
+  return isWideType(t) && sizeOf(t) === 8;
+}
+function keepsOnlyLow(t) {
+  return t.kind === "base" && sizeOf(t) <= 4 && !isBoolType(t) || t.kind === "pointer";
+}
+function wrapTo32(value, type) {
+  return isUnsignedType(type) ? BigInt.asUintN(32, value) : BigInt.asIntN(32, value);
+}
+var at = (pos) => `${pos.file}:${pos.line}:${pos.column}`;
 
 // node:path
 function assertPath(path) {
@@ -3821,10 +3950,9 @@ __o_call_bc:
 
 // src/codegen/i8080/compile.ts
 function compileProgram(p, options = {}) {
-  const checkWarnings = checkProgram(p);
+  const warnings = [...checkProgram(p), ...longLongWarnings(p)];
   p = linkBuiltins(p);
   const out = new Emitter(new SymbolNames(programNames(p)));
-  const warnings = [...checkWarnings];
   const org = options.org ?? 256;
   const rk86 = options.target === "rk86";
   out.directive(`ORG ${toHex(org)}`);
@@ -4194,7 +4322,7 @@ function compileAssign(out, n, used, warnings) {
   out.instruction("PUSH", "H");
   if (n.kind === "compound") {
     loadFromHL(out, type);
-    const lowBits = !isWideType(type) && !isBoolType(type) && keepsLowBits(n.op, n.value);
+    const lowBits = !isWideType(type) && !isBoolType(type) && keepsLowBits(n.op, n.value, 16);
     const operands = lowBits ? UINT : operandType(n.op, target, n.value);
     convertValue(out, type, operands);
     compileOperation(out, n.op, target, n.value, operands, warnings);
@@ -4316,7 +4444,7 @@ function compileWord(out, n, warnings) {
   } else if (n.kind === "unary" && (n.op === "neg" || n.op === "bnot")) {
     compileWord(out, n.arg, warnings);
     negateHL(out, n.op);
-  } else if (n.kind === "binary" && keepsLowBits(n.op, n.rhs)) {
+  } else if (n.kind === "binary" && keepsLowBits(n.op, n.rhs, 16)) {
     compileBinary(out, n.op, n.lhs, n.rhs, warnings, UINT);
   } else if (n.kind === "member" || n.kind === "unary" && n.op === "deref") {
     compileAddrOf(out, n, warnings);
@@ -4324,13 +4452,6 @@ function compileWord(out, n, warnings) {
   } else {
     compileExpression(out, n, warnings);
   }
-}
-function keepsLowBits(op, rhs) {
-  if (op === "shl") {
-    const count = foldConst(rhs);
-    return count !== null && count >= 0n && count < 16n;
-  }
-  return op === "add" || op === "sub" || op === "mul" || op === "and" || op === "or" || op === "xor";
 }
 function convertValue(out, from, to) {
   if (!isWideType(to)) {
@@ -4369,21 +4490,6 @@ function isZeroOrOne(n) {
   if (n.kind === "unary")
     return n.op === "not";
   return n.kind === "binary" && (isCompare(n.op) || n.op === "logand" || n.op === "logor");
-}
-function operandType(op, lhs, rhs) {
-  if (op === "shl" || op === "shr")
-    return promote(exprType(lhs));
-  const common = commonType(exprType(lhs), exprType(rhs));
-  const isUnsignedWord = (n) => {
-    const value = foldConst(n);
-    if (value !== null)
-      return value >= 0n && value <= 0xffffn;
-    return !isWideType(exprType(n)) && isUnsignedType(exprType(n));
-  };
-  return isCompare(op) && isWideType(common) && isUnsignedWord(lhs) && isUnsignedWord(rhs) ? UINT : common;
-}
-function isCompare(op) {
-  return op === "eq" || op === "ne" || op === "lt" || op === "le" || op === "gt" || op === "ge";
 }
 function loadFromHL(out, type) {
   if (type.kind === "array" || type.kind === "struct" || type.kind === "function")

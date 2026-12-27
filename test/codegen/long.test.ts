@@ -181,14 +181,49 @@ test("recursive long function", () => {
 
 describe("long long", () => {
   test("is stored in 8 bytes and computed in 32 bits", () => {
-    const source = (e: string): string => `long long v = 100000, a[2]; unsigned long long u; int k = 1;
+    const value = (e: string): number => run(`long long v = 100000, a[2]; unsigned long long u; int k = 1;
       long long same(long long x, int y) { return x + y; }
-      int main(void) { a[0] = -5; a[k] = v * 3; u = 7; ${e} }`;
-    expect(run(source("return a[1] == 300000 && a[0] == -5 && sizeof(v) == 8;"))).toBe(1);
-    expect(run(source("return same(v, 5) - v;"))).toBe(5);
-    expect(run(source("return ((int*)a)[2] * 10 + ((int*)a)[3];"))).toBe(-11);
-    expect(run(source("return ((int*)&u)[2] + ((int*)&u)[3] + ((int*)a)[7];"))).toBe(0);
+      int main(void) { a[0] = -5; a[k] = v * 3; u = 7; ${e} }`, "global", /long long is computed in 32 bits/);
+    expect(value("return a[1] == 300000 && a[0] == -5 && sizeof(v) == 8;")).toBe(1);
+    expect(value("return same(v, 5) - v;")).toBe(5);
+    expect(value("return ((int*)a)[2] * 10 + ((int*)a)[3];")).toBe(-11);
+    expect(value("return ((int*)&u)[2] + ((int*)&u)[3] + ((int*)a)[7];")).toBe(0);
   });
+
+  const warnings = (body: string): readonly string[] =>
+    compile(`long long v, w; unsigned long u; long l; int n;\nint main(void) { ${body} return 0; }`).warnings;
+
+  test("warns about the first operation and counts the others", () => {
+    expect(warnings("v = v + 1;")).toEqual(["/a.c:2:24: long long is computed in 32 bits, larger results are wrong"]);
+    expect(warnings("v = v * w + 1;")[0]).toEndWith("are wrong (and in 1 more place)");
+    expect(warnings("v = v * w; v++; n = v < w;")[0]).toEndWith("are wrong (and in 2 more places)");
+  });
+  test("warns about constants over 32 bits", () => {
+    expect(warnings("v = 4294967296;")).toEqual([
+      "/a.c:2:22: 4294967296 does not fit in the 32 bits in which long long is computed"]);
+    expect(warnings("static long long x = 3000000000;")).toHaveLength(1);
+    expect(warnings("static long long x[2] = {0, 3000000000};")).toHaveLength(1);
+  });
+  for (const body of [
+    "v += l;", "v -= 1;", "v = -v;", "v = ~w;", "n = v == w;", "n = v >> 3;", "l = v / 3;", "l = 1 << n; v = v << n;", "v++;", "l = (v + 1) >> 1;",
+    "_Bool b = v + 1;",
+  ]) {
+    test(`warns: ${body}`, () => expect(warnings(body)).toHaveLength(1));
+  }
+  for (const body of [
+    "v = w;", "v = l;", "v = 5;", "l = v + w;", "l = (long)(v * w - 3);", "u = u + 3000000000;", "u = 4000000000;", "u ^= 3000000000;",
+    "n = u < 3000000000;", "n = u == 4294967295;", "u = u / 3000000000;", "if (v) n = 1;", "n = !v;", "l = v << 3;", "l = (1LL << 40) >> 38;",
+    "n = sizeof(v);", "unsigned long x[2] = {1, 3000000000};",
+  ]) {
+    test(`does not warn: ${body}`, () => expect(warnings(body)).toEqual([]));
+  }
+});
+
+test("unsigned long with a constant above LONG_MAX", () => {
+  const value = (e: string): number => run(`unsigned long one = 1, big = 4000000000; int main(void) { return ${e}; }`);
+  expect(value("(one < 3000000000) * 100 + (big > 3000000000) * 10 + (3000000000 >= big)")).toBe(110);
+  expect(value("(big == 4000000000) * 10 + (big != 4000000000)")).toBe(10);
+  expect(value("(int)(big / 3000000000) * 10 + ((unsigned long)(big % 3000000000) == 1000000000)")).toBe(11);
 });
 
 describe("printing a long", () => {

@@ -2,12 +2,13 @@
 // enum values, sizeof) and the codegen (signedness, load width, pointer
 // scaling).
 
-import type { BaseType, CNode, CType, StructField } from "./ast.ts";
+import type { BaseType, BinaryOp, CNode, CType, StructField } from "./ast.ts";
 
 type StructType = Extract<CType, { kind: "struct" }>;
 
 export const INT: CType = { kind: "base", base: "int" };
 export const UINT: CType = { kind: "base", base: "uint" };
+export const ULONG: CType = { kind: "base", base: "ulong" };
 export const CHAR: CType = { kind: "base", base: "char" };
 
 const BASE_SIZES: Record<BaseType, number> = {
@@ -76,6 +77,38 @@ export function commonType(a: CType, b: CType): CType {
   if (x.kind !== "base") return x;
   if (y.kind !== "base") return y;
   return RANK.indexOf(x.base) >= RANK.indexOf(y.base) ? x : y;
+}
+
+// Type in which the operands of `op` are computed.
+export function operandType(op: BinaryOp, lhs: CNode, rhs: CNode): CType {
+  if (op === "shl" || op === "shr") return promote(exprType(lhs));
+  const common = commonType(exprType(lhs), exprType(rhs));
+  // A large constant has a larger type than needed: in `u < 40000` it is a
+  // long, in `ul < 3000000000` a long long.
+  if (!isWideType(common)) return common;
+  const areUnsigned = (bits: number): boolean => isUnsignedValue(lhs, bits) && isUnsignedValue(rhs, bits);
+  if (isCompare(op) && areUnsigned(16)) return UINT;
+  return (isCompare(op) || op === "div" || op === "mod") && areUnsigned(32) ? ULONG : common;
+}
+
+function isUnsignedValue(n: CNode, bits: number): boolean {
+  const value = foldConst(n);
+  if (value !== null) return value === BigInt.asUintN(bits, value);
+  const type = exprType(n);
+  return isUnsignedType(type) && sizeOf(type) * 8 <= bits;
+}
+
+export function isCompare(op: BinaryOp): boolean {
+  return op === "eq" || op === "ne" || op === "lt" || op === "le" || op === "gt" || op === "ge";
+}
+
+// Whether the low `bits` bits of the result depend only on those of the operands.
+export function keepsLowBits(op: BinaryOp, rhs: CNode, bits: number): boolean {
+  if (op === "shl") {
+    const count = foldConst(rhs);
+    return count !== null && count >= 0n && count < bits;
+  }
+  return op === "add" || op === "sub" || op === "mul" || op === "and" || op === "or" || op === "xor";
 }
 
 export function findField(struct: StructType, name: string): StructField | null {

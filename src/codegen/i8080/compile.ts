@@ -1,8 +1,9 @@
 import type { BinaryOp, CFunction, CNode, CProgram, CType, CVariable, InitializerValue, StructField } from "../../frontend/ast.ts";
 import { addressTakenFunctions, calledName, checkProgram } from "../../frontend/check.ts";
+import { longLongWarnings } from "../../frontend/check-long-long.ts";
 import { initializerLeaves, type InitializerLeaf } from "../../frontend/initializer.ts";
 import {
-  INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isBoolType, isByteType, isWideType, promote, isUnsignedType, memberStruct, pointee, sizeOf, wrapToType,
+  INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isBoolType, isByteType, isCompare, isWideType, keepsLowBits, operandType, promote, isUnsignedType, memberStruct, pointee, sizeOf, wrapToType,
 } from "../../frontend/types.ts";
 import { collectReferencedNames, isExternDeclaration, someNode } from "../../frontend/walk.ts";
 import { linkBuiltins } from "../../runtime/link.ts";
@@ -21,10 +22,9 @@ export type Target = "cpm" | "rk86";
 export function compileProgram(
   p: CProgram, options: { org?: number; target?: Target } = {},
 ): CompileResult {
-  const checkWarnings = checkProgram(p);
+  const warnings = [...checkProgram(p), ...longLongWarnings(p)];
   p = linkBuiltins(p);
   const out = new Emitter(new SymbolNames(programNames(p)));
-  const warnings = [...checkWarnings];
   const org = options.org ?? 0x0100;
   const rk86 = options.target === "rk86";
 
@@ -420,7 +420,7 @@ function compileAssign(
   out.instruction("PUSH", "H");
   if (n.kind === "compound") {
     loadFromHL(out, type);
-    const lowBits = !isWideType(type) && !isBoolType(type) && keepsLowBits(n.op, n.value);
+    const lowBits = !isWideType(type) && !isBoolType(type) && keepsLowBits(n.op, n.value, 16);
     const operands = lowBits ? UINT : operandType(n.op, target, n.value);
     convertValue(out, type, operands);
     compileOperation(out, n.op, target, n.value, operands, warnings);
@@ -552,7 +552,7 @@ function compileWord(out: Emitter, n: CNode, warnings: string[]): void {
   } else if (n.kind === "unary" && (n.op === "neg" || n.op === "bnot")) {
     compileWord(out, n.arg, warnings);
     negateHL(out, n.op);
-  } else if (n.kind === "binary" && keepsLowBits(n.op, n.rhs)) {
+  } else if (n.kind === "binary" && keepsLowBits(n.op, n.rhs, 16)) {
     compileBinary(out, n.op, n.lhs, n.rhs, warnings, UINT);
   } else if (n.kind === "member" || (n.kind === "unary" && n.op === "deref")) {
     compileAddrOf(out, n, warnings);
@@ -560,15 +560,6 @@ function compileWord(out: Emitter, n: CNode, warnings: string[]): void {
   } else {
     compileExpression(out, n, warnings);
   }
-}
-
-// Whether the low 16 bits of the result depend only on those of the operands.
-function keepsLowBits(op: BinaryOp, rhs: CNode): boolean {
-  if (op === "shl") {
-    const count = foldConst(rhs);
-    return count !== null && count >= 0n && count < 16n;
-  }
-  return op === "add" || op === "sub" || op === "mul" || op === "and" || op === "or" || op === "xor";
 }
 
 // Convert the value in HL or DE:HL between types.
@@ -614,23 +605,6 @@ function isZeroOrOne(n: CNode): boolean {
   if (isBoolType(exprType(n))) return true;
   if (n.kind === "unary") return n.op === "not";
   return n.kind === "binary" && (isCompare(n.op) || n.op === "logand" || n.op === "logor");
-}
-
-// Type in which the operands of `op` are computed.
-function operandType(op: BinaryOp, lhs: CNode, rhs: CNode): CType {
-  if (op === "shl" || op === "shr") return promote(exprType(lhs));
-  const common = commonType(exprType(lhs), exprType(rhs));
-  // `u < 40000`: the constant is a long, but 16 unsigned bits are enough.
-  const isUnsignedWord = (n: CNode): boolean => {
-    const value = foldConst(n);
-    if (value !== null) return value >= 0n && value <= 0xffffn;
-    return !isWideType(exprType(n)) && isUnsignedType(exprType(n));
-  };
-  return isCompare(op) && isWideType(common) && isUnsignedWord(lhs) && isUnsignedWord(rhs) ? UINT : common;
-}
-
-function isCompare(op: BinaryOp): boolean {
-  return op === "eq" || op === "ne" || op === "lt" || op === "le" || op === "gt" || op === "ge";
 }
 
 // Load the value of type `type` that HL points at. Arrays, structs and

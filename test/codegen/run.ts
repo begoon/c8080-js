@@ -18,8 +18,10 @@ export function compile(source: string, defaultMode: Mode = "global"): CompileRe
   return compileProgram(program, { org: 0x0100 });
 }
 
-export function execute(source: string, defaultMode: Mode = "global"): SimResult {
-  const { asm: text, warnings } = compile(source, defaultMode);
+// Fails on any warning, except those that `allowed` matches.
+export function execute(source: string, defaultMode: Mode = "global", allowed?: RegExp): SimResult {
+  const { asm: text, warnings: all } = compile(source, defaultMode);
+  const warnings = all.filter((w) => !allowed?.test(w));
   if (warnings.length > 0) throw new Error(warnings.join("\n"));
   // Memory starts dirty, so anything left uninitialized shows up.
   const memory = new Uint8Array(65536).fill(0xa5);
@@ -28,8 +30,8 @@ export function execute(source: string, defaultMode: Mode = "global"): SimResult
 }
 
 // What an `int main` returns.
-export function run(source: string, defaultMode: Mode = "global"): number {
-  const { hl } = execute(source, defaultMode);
+export function run(source: string, defaultMode: Mode = "global", allowed?: RegExp): number {
+  const { hl } = execute(source, defaultMode, allowed);
   return hl > 0x7fff ? hl - 0x10000 : hl;
 }
 
