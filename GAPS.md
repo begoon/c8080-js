@@ -1,7 +1,7 @@
 # Known gaps
 
 What the compiler does not do yet, or does differently from C. Each entry was
-checked by running a program (2026-12-27, after version 0.3.0), unless it says
+checked by running a program (2026-12-27, after version 0.4.0), unless it says
 otherwise. The most harmful come first.
 
 ## Wrong result without a warning
@@ -11,8 +11,6 @@ otherwise. The most harmful come first.
   `__stack`: the caller saves the frame only when it calls by name.
 - **`long long` arithmetic.** Stored in 8 bytes, computed in 32 bits:
   `long long a = 4294967296; a != 0` is false.
-- **Conversion to `_Bool`.** Keeps the low byte instead of testing for zero:
-  `_Bool b = 256;` gives 0, C requires 1.
 
 ## Not supported
 

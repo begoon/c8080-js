@@ -2,7 +2,7 @@ import type { BinaryOp, CFunction, CNode, CProgram, CType, CVariable, Initialize
 import { calledName, checkProgram } from "../../frontend/check.ts";
 import { initializerLeaves, type InitializerLeaf } from "../../frontend/initializer.ts";
 import {
-  INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isByteType, isWideType, promote, isUnsignedType, memberStruct, pointee, sizeOf,
+  INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isBoolType, isByteType, isWideType, promote, isUnsignedType, memberStruct, pointee, sizeOf, wrapToType,
 } from "../../frontend/types.ts";
 import { collectReferencedNames, isExternDeclaration, someNode } from "../../frontend/walk.ts";
 import { linkBuiltins } from "../../runtime/link.ts";
@@ -381,10 +381,12 @@ function compileAssign(
   out.instruction("PUSH", "H");
   if (n.kind === "compound") {
     loadFromHL(out, type);
-    const operands = !isWideType(type) && keepsLowBits(n.op, n.value) ? UINT : operandType(n.op, target, n.value);
+    const lowBits = !isWideType(type) && !isBoolType(type) && keepsLowBits(n.op, n.value);
+    const operands = lowBits ? UINT : operandType(n.op, target, n.value);
     convertValue(out, type, operands);
     compileOperation(out, n.op, target, n.value, operands, warnings);
-    if (!isWideType(operands)) convertValue(out, operands, type);
+    if (isBoolType(type)) convertToBool(out, operands);
+    else if (!isWideType(operands)) convertValue(out, operands, type);
   } else {
     compileForStore(out, value, type, warnings);
   }
@@ -408,7 +410,7 @@ function compileAssign(
 // Compile a value about to be stored as `type`; the upper byte of HL does not
 // matter for byte types.
 function compileForStore(out: Emitter, n: CNode, type: CType, warnings: string[]): void {
-  if (isWideType(type)) compileAs(out, n, type, warnings);
+  if (isWideType(type) || isBoolType(type)) compileAs(out, n, type, warnings);
   else compileWord(out, n, warnings);
 }
 
@@ -471,6 +473,16 @@ function loadWideConst(out: Emitter, value: bigint): void {
 // Compile `n` and convert it to `type`.
 function compileAs(out: Emitter, n: CNode, type: CType, warnings: string[]): void {
   const from = exprType(n);
+  if (isBoolType(type)) {
+    const value = foldConst(n);
+    if (value !== null) {
+      out.instruction("LXI", `H,${value === 0n ? 0 : 1}`);
+      return;
+    }
+    compileExpression(out, n, warnings);
+    if (!isZeroOrOne(n)) convertToBool(out, from);
+    return;
+  }
   if (!isWideType(type)) {
     compileWord(out, n, warnings);
     convertHL(out, from, type);
@@ -539,12 +551,30 @@ function convertValue(out: Emitter, from: CType, to: CType): void {
 // Zero flag = the value of `n` is zero.
 function compileCondition(out: Emitter, n: CNode, warnings: string[]): void {
   compileExpression(out, n, warnings);
+  testValue(out, exprType(n));
+}
+
+// Zero flag = the value in HL or DE:HL is zero.
+function testValue(out: Emitter, type: CType): void {
   out.instruction("MOV", "A,H");
   out.instruction("ORA", "L");
-  if (isWideType(exprType(n))) {
+  if (isWideType(type)) {
     out.instruction("ORA", "D");
     out.instruction("ORA", "E");
   }
+}
+
+// HL = 1 if the value in HL or DE:HL is not zero, otherwise 0.
+function convertToBool(out: Emitter, from: CType): void {
+  testValue(out, from);
+  setBoolFromFlag(out, "JNZ");
+}
+
+// Whether the value is 0 or 1 already, so conversion to _Bool changes nothing.
+function isZeroOrOne(n: CNode): boolean {
+  if (isBoolType(exprType(n))) return true;
+  if (n.kind === "unary") return n.op === "not";
+  return n.kind === "binary" && (isCompare(n.op) || n.op === "logand" || n.op === "logor");
 }
 
 // Type in which the operands of `op` are computed.
@@ -966,6 +996,13 @@ function compileIncDec(out: Emitter, op: string, arg: CNode, warnings: string[])
     return;
   }
 
+  // One more than a _Bool is always 1; one less toggles it.
+  const changeByte = (): void => {
+    if (!isBoolType(type)) out.instruction(isInc ? "INR" : "DCR", "A");
+    else if (isInc) out.instruction("MVI", "A,1");
+    else out.instruction("XRI", "1");
+  };
+
   // For a var: load, mutate, store; result in HL.
   if (arg.kind === "var") {
     const addr = variableAddress(out, arg.name, arg.resolved);
@@ -973,7 +1010,7 @@ function compileIncDec(out: Emitter, op: string, arg: CNode, warnings: string[])
       out.instruction("LDA", addr);
       if (!isPre) extendA(out, type);
       if (!isPre && !isUnsignedType(type)) out.instruction("LDA", addr); // extendA used A
-      out.instruction(isInc ? "INR" : "DCR", "A");
+      changeByte();
       out.instruction("STA", addr);
       if (isPre) extendA(out, type);
       return;
@@ -991,7 +1028,7 @@ function compileIncDec(out: Emitter, op: string, arg: CNode, warnings: string[])
   if (isByteType(type)) {
     out.instruction("MOV", "A,M");
     if (!isPre) out.instruction("PUSH", "PSW"); // save old value
-    out.instruction(isInc ? "INR" : "DCR", "A");
+    changeByte();
     out.instruction("MOV", "M,A");
     if (!isPre) out.instruction("POP", "PSW"); // restore old
     extendA(out, type);
@@ -1030,6 +1067,7 @@ function extendA(out: Emitter, type: CType): void {
 
 // Narrow HL to a byte type. Conversions between wider types keep all 16 bits.
 function convertHL(out: Emitter, from: CType, to: CType): void {
+  if (isBoolType(to)) return; // compileAs and convertToBool have done it
   if (!isByteType(to)) return;
   if (isByteType(from) && isUnsignedType(from) === isUnsignedType(to)) return;
   out.instruction("MOV", "A,L");
@@ -1165,15 +1203,16 @@ function compileArguments(
   warnings: string[],
 ): void {
   const declared = variadic ? paramTypes.length : args.length;
-  // Every slot is a word, or as large as the wide type it holds.
-  const slotType = (t: CType): CType => (isWideType(t) ? t : INT);
+  // Every slot is a word, or as large as the wide type it holds. Bytes are
+  // passed as words, but a _Bool has to be converted.
+  const slotType = (t: CType): CType => (isWideType(t) || isBoolType(t) ? t : INT);
   const fixed = args.slice(0, declared).map((arg, i) => ({
     arg, slot: paramAddr(out.names.unique(name), i + 1), type: slotType(paramTypes[i] ?? exprType(arg)),
   }));
   // Extra variadic args go into a contiguous global `__va_args` buffer.
   let extraSize = 0;
   const extras = args.slice(declared).map((arg) => {
-    const type = slotType(exprType(arg));
+    const type = slotType(promote(exprType(arg)));
     const slot = `__va_args+${extraSize}`;
     extraSize += sizeOf(type);
     return { arg, slot, type };
@@ -1233,7 +1272,7 @@ function compileIndirectCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, 
   }
   if (arg) {
     out.instruction("PUSH", "H");
-    compileWord(out, arg, warnings);
+    compileForStore(out, arg, type ?? INT, warnings);
     out.instruction("POP", "D");
   } else {
     out.instruction("XCHG");
@@ -1670,6 +1709,11 @@ function emitInitializerData(out: Emitter, type: CType, init: InitializerValue):
   if (init.kind === "expr") {
     let e = init.expr;
     while (e.kind === "cast" && !isByteType(e.type)) e = e.arg;
+    // An address is never zero.
+    if (isBoolType(type) && ((e.kind === "const" && typeof e.value === "string") || pointerValue(e) !== null)) {
+      emitScalarBytes(out, type, 1n);
+      return;
+    }
     // String literal initializing a char array: emit DB "text", 0.
     // Initializing a char* (or any pointer): emit a DW pointing to an interned copy.
     if (e.kind === "const" && typeof e.value === "string") {
@@ -1690,12 +1734,12 @@ function emitInitializerData(out: Emitter, type: CType, init: InitializerValue):
       out.directiveRaw(`DW   ${symbol}`);
       return;
     }
-    const v = foldConst(e);
+    const v = foldConst(init.expr);
     if (v === null) {
       out.directiveRaw(`DS   ${Math.max(sizeOf(type), 1)}   ; non-constant initializer dropped`);
       return;
     }
-    emitScalarBytes(out, type, v);
+    emitScalarBytes(out, type, wrapToType(v, type));
     return;
   }
   emitLeaves(out, initializerLeaves(type, init), Math.max(sizeOf(type), 1));
@@ -1715,7 +1759,7 @@ function emitLeaves(out: Emitter, leaves: readonly InitializerLeaf[], size: numb
 function isStaticValue(type: CType, e: CNode): boolean {
   while (e.kind === "cast" && !isByteType(e.type)) e = e.arg;
   return foldConst(e) !== null || (e.kind === "const" && typeof e.value === "string") ||
-    (sizeOf(type) === 2 && pointerValue(e) !== null);
+    ((sizeOf(type) === 2 || isBoolType(type)) && pointerValue(e) !== null);
 }
 
 // Address an initializer denotes: `function`, `array`, `&name`, `&array[2]`,

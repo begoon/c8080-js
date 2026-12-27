@@ -142,6 +142,9 @@ function sizeOf(t) {
 function isByteType(t) {
   return t.kind === "base" && BASE_SIZES[t.base] === 1;
 }
+function isBoolType(t) {
+  return t.kind === "base" && t.base === "bool";
+}
 function isWideType(t) {
   return t.kind === "base" && (t.base === "long" || t.base === "ulong" || t.base === "llong" || t.base === "ullong");
 }
@@ -254,6 +257,8 @@ function exprType(n) {
   }
 }
 function wrapToType(v, t) {
+  if (isBoolType(t))
+    return bool(v !== 0n);
   const bits = sizeOf(t) * 8;
   if (bits === 0 || t.kind !== "base" && t.kind !== "pointer")
     return v;
@@ -4116,10 +4121,13 @@ function compileAssign(out, n, used, warnings) {
   out.instruction("PUSH", "H");
   if (n.kind === "compound") {
     loadFromHL(out, type);
-    const operands = !isWideType(type) && keepsLowBits(n.op, n.value) ? UINT : operandType(n.op, target, n.value);
+    const lowBits = !isWideType(type) && !isBoolType(type) && keepsLowBits(n.op, n.value);
+    const operands = lowBits ? UINT : operandType(n.op, target, n.value);
     convertValue(out, type, operands);
     compileOperation(out, n.op, target, n.value, operands, warnings);
-    if (!isWideType(operands))
+    if (isBoolType(type))
+      convertToBool(out, operands);
+    else if (!isWideType(operands))
       convertValue(out, operands, type);
   } else {
     compileForStore(out, value, type, warnings);
@@ -4141,7 +4149,7 @@ function compileAssign(out, n, used, warnings) {
   }
 }
 function compileForStore(out, n, type, warnings) {
-  if (isWideType(type))
+  if (isWideType(type) || isBoolType(type))
     compileAs(out, n, type, warnings);
   else
     compileWord(out, n, warnings);
@@ -4196,6 +4204,17 @@ function loadWideConst(out, value) {
 }
 function compileAs(out, n, type, warnings) {
   const from = exprType(n);
+  if (isBoolType(type)) {
+    const value = foldConst(n);
+    if (value !== null) {
+      out.instruction("LXI", `H,${value === 0n ? 0 : 1}`);
+      return;
+    }
+    compileExpression(out, n, warnings);
+    if (!isZeroOrOne(n))
+      convertToBool(out, from);
+    return;
+  }
   if (!isWideType(type)) {
     compileWord(out, n, warnings);
     convertHL(out, from, type);
@@ -4257,12 +4276,26 @@ function convertValue(out, from, to) {
 }
 function compileCondition(out, n, warnings) {
   compileExpression(out, n, warnings);
+  testValue(out, exprType(n));
+}
+function testValue(out, type) {
   out.instruction("MOV", "A,H");
   out.instruction("ORA", "L");
-  if (isWideType(exprType(n))) {
+  if (isWideType(type)) {
     out.instruction("ORA", "D");
     out.instruction("ORA", "E");
   }
+}
+function convertToBool(out, from) {
+  testValue(out, from);
+  setBoolFromFlag(out, "JNZ");
+}
+function isZeroOrOne(n) {
+  if (isBoolType(exprType(n)))
+    return true;
+  if (n.kind === "unary")
+    return n.op === "not";
+  return n.kind === "binary" && (isCompare(n.op) || n.op === "logand" || n.op === "logor");
 }
 function operandType(op, lhs, rhs) {
   if (op === "shl" || op === "shr")
@@ -4684,6 +4717,14 @@ function compileIncDec(out, op, arg, warnings) {
       callHelper(out, isInc ? "__o_dec_32" : "__o_inc_32");
     return;
   }
+  const changeByte = () => {
+    if (!isBoolType(type))
+      out.instruction(isInc ? "INR" : "DCR", "A");
+    else if (isInc)
+      out.instruction("MVI", "A,1");
+    else
+      out.instruction("XRI", "1");
+  };
   if (arg.kind === "var") {
     const addr = variableAddress(out, arg.name, arg.resolved);
     if (isByteType(type)) {
@@ -4692,7 +4733,7 @@ function compileIncDec(out, op, arg, warnings) {
         extendA(out, type);
       if (!isPre && !isUnsignedType(type))
         out.instruction("LDA", addr);
-      out.instruction(isInc ? "INR" : "DCR", "A");
+      changeByte();
       out.instruction("STA", addr);
       if (isPre)
         extendA(out, type);
@@ -4713,7 +4754,7 @@ function compileIncDec(out, op, arg, warnings) {
     out.instruction("MOV", "A,M");
     if (!isPre)
       out.instruction("PUSH", "PSW");
-    out.instruction(isInc ? "INR" : "DCR", "A");
+    changeByte();
     out.instruction("MOV", "M,A");
     if (!isPre)
       out.instruction("POP", "PSW");
@@ -4750,6 +4791,8 @@ function extendA(out, type) {
   out.instruction("MOV", "H,A");
 }
 function convertHL(out, from, to) {
+  if (isBoolType(to))
+    return;
   if (!isByteType(to))
     return;
   if (isByteType(from) && isUnsignedType(from) === isUnsignedType(to))
@@ -4872,7 +4915,7 @@ function keepingValue(out, type, body) {
 }
 function compileArguments(out, name, variadic, paramTypes, args, warnings) {
   const declared = variadic ? paramTypes.length : args.length;
-  const slotType = (t) => isWideType(t) ? t : INT;
+  const slotType = (t) => isWideType(t) || isBoolType(t) ? t : INT;
   const fixed = args.slice(0, declared).map((arg, i) => ({
     arg,
     slot: paramAddr(out.names.unique(name), i + 1),
@@ -4880,7 +4923,7 @@ function compileArguments(out, name, variadic, paramTypes, args, warnings) {
   }));
   let extraSize = 0;
   const extras = args.slice(declared).map((arg) => {
-    const type = slotType(exprType(arg));
+    const type = slotType(promote(exprType(arg)));
     const slot = `__va_args+${extraSize}`;
     extraSize += sizeOf(type);
     return { arg, slot, type };
@@ -4937,7 +4980,7 @@ function compileIndirectCall(out, n, warnings) {
   }
   if (arg) {
     out.instruction("PUSH", "H");
-    compileWord(out, arg, warnings);
+    compileForStore(out, arg, type ?? INT, warnings);
     out.instruction("POP", "D");
   } else {
     out.instruction("XCHG");
@@ -5394,6 +5437,10 @@ function emitInitializerData(out, type, init) {
     let e = init.expr;
     while (e.kind === "cast" && !isByteType(e.type))
       e = e.arg;
+    if (isBoolType(type) && (e.kind === "const" && typeof e.value === "string" || pointerValue(e) !== null)) {
+      emitScalarBytes(out, type, 1n);
+      return;
+    }
     if (e.kind === "const" && typeof e.value === "string") {
       if (type.kind === "pointer") {
         const label = out.internString(e.value);
@@ -5412,12 +5459,12 @@ function emitInitializerData(out, type, init) {
       out.directiveRaw(`DW   ${symbol}`);
       return;
     }
-    const v = foldConst(e);
+    const v = foldConst(init.expr);
     if (v === null) {
       out.directiveRaw(`DS   ${Math.max(sizeOf(type), 1)}   ; non-constant initializer dropped`);
       return;
     }
-    emitScalarBytes(out, type, v);
+    emitScalarBytes(out, type, wrapToType(v, type));
     return;
   }
   emitLeaves(out, initializerLeaves(type, init), Math.max(sizeOf(type), 1));
@@ -5436,7 +5483,7 @@ function emitLeaves(out, leaves, size) {
 function isStaticValue(type, e) {
   while (e.kind === "cast" && !isByteType(e.type))
     e = e.arg;
-  return foldConst(e) !== null || e.kind === "const" && typeof e.value === "string" || sizeOf(type) === 2 && pointerValue(e) !== null;
+  return foldConst(e) !== null || e.kind === "const" && typeof e.value === "string" || (sizeOf(type) === 2 || isBoolType(type)) && pointerValue(e) !== null;
 }
 function addressConstant(out, n) {
   const a = pointerValue(n);

@@ -36,6 +36,11 @@ export function isByteType(t: CType): boolean {
   return t.kind === "base" && BASE_SIZES[t.base] === 1;
 }
 
+// Conversion to _Bool tests for zero instead of dropping the upper bits.
+export function isBoolType(t: CType): boolean {
+  return t.kind === "base" && t.base === "bool";
+}
+
 // Integers that take 32 bits to compute with.
 export function isWideType(t: CType): boolean {
   return t.kind === "base" && (t.base === "long" || t.base === "ulong" || t.base === "llong" || t.base === "ullong");
@@ -131,7 +136,8 @@ export function exprType(n: CNode): CType {
 }
 
 // Convert `v` to the value it has once stored in type `t`.
-function wrapToType(v: bigint, t: CType): bigint {
+export function wrapToType(v: bigint, t: CType): bigint {
+  if (isBoolType(t)) return bool(v !== 0n);
   const bits = sizeOf(t) * 8;
   if (bits === 0 || (t.kind !== "base" && t.kind !== "pointer")) return v;
   return isUnsignedType(t) ? BigInt.asUintN(bits, v) : BigInt.asIntN(bits, v);
