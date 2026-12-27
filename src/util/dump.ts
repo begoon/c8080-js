@@ -1,4 +1,5 @@
 import type { CFunction, CNode, CProgram, CType, CVariable } from "../frontend/ast.ts";
+import { childNodes } from "../frontend/walk.ts";
 
 export function dumpProgram(p: CProgram): string {
   const lines: string[] = [];
@@ -59,6 +60,15 @@ export function dumpNode(n: CNode, indent: string): string[] {
       emit("assign");
       child(n.target);
       child(n.value);
+      break;
+    case "compound":
+      emit(`compound ${n.op}`);
+      child(n.target);
+      child(n.value);
+      break;
+    case "init":
+      emit(`init ${n.variable.name}: ${formatType(n.variable.type)}`);
+      childNodes(n).forEach(child);
       break;
     case "unary":
       emit(`unary ${n.op}`);

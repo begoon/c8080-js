@@ -26,8 +26,9 @@ export class SymbolTable {
   pushScope(): void { this.stack.push(emptyScope()); }
   popScope(): void { if (this.stack.length > 1) this.stack.pop(); }
 
-  declareVariable(v: CVariable): void {
-    this.top().variables.set(v.name, v);
+  // `name` is what the source calls the variable, when that differs from `v.name`.
+  declareVariable(v: CVariable, name = v.name): void {
+    this.top().variables.set(name, v);
   }
 
   lookupVariable(name: string): CVariable | null {

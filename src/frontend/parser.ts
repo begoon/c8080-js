@@ -10,6 +10,7 @@ import type {
   InitializerValue,
   StructField,
 } from "./ast.ts";
+import { completeArray, normalizeInitializer } from "./initializer.ts";
 import { Lex } from "./lex.ts";
 import { SymbolTable } from "./symbols.ts";
 import { INT, UINT, CHAR, decay, foldConst, integerLiteral, sizeOf, sizeOfExpr } from "./types.ts";
@@ -51,6 +52,9 @@ export class Parser {
   // was encountered. We resolve against sourceFile's dir first for c8080 semantics.
   readonly functionLinks = new Map<string, { rel: string; sourceFile: string }>();
   private currentFunctionLocals: CVariable[] = [];
+  private currentFunctionName = "";
+  // `static` locals live as globals under a unique name.
+  private readonly staticLocals: CVariable[] = [];
   private readonly defaultMode: StorageMode;
 
   constructor(private readonly lex: Lex, options: ParserOptions = {}) {
@@ -61,7 +65,7 @@ export class Parser {
     const globals: CVariable[] = [];
     const functions: CFunction[] = [];
     while (!this.lex.atEnd()) this.parseTopLevel(globals, functions);
-    return { globals, functions, cmm: false };
+    return { globals: [...globals, ...this.staticLocals], functions, cmm: false };
   }
 
   // ---------- top-level ----------
@@ -92,7 +96,7 @@ export class Parser {
       if (attributes.address !== null && ts.storage !== "extern") {
         this.lex.throwHere("__address can only be used for external variables");
       }
-      const initializer = this.lex.ifText("=") ? this.parseInitializer() : null;
+      const initializer = this.lex.ifText("=") ? this.parseInitializerFor(d.type) : null;
       const variable: CVariable = {
         name: d.name, type: completeArray(d.type, initializer), pos: varPos,
         storage: ts.storage === "auto" ? "global" : ts.storage,
@@ -207,6 +211,7 @@ export class Parser {
 
     this.symbols.pushScope();
     this.currentFunctionLocals = [];
+    this.currentFunctionName = func.name;
     for (const p of params) if (p.name) this.symbols.declareVariable(p);
     const body = this.parseBlock(pos);
     const locals = this.currentFunctionLocals;
@@ -536,27 +541,49 @@ export class Parser {
     for (;;) {
       const declPos = this.pos();
       const { name, type } = this.parseNamedDeclarator(ts.base);
-      const local: CVariable = {
-        name, type, pos: declPos,
-        storage: ts.storage,
-        address: null, linkFile: null, initializer: null,
-      };
-      this.symbols.declareVariable(local);
-      this.currentFunctionLocals.push(local);
-      let initExpr: CNode | null = null;
-      if (this.lex.ifText("=")) {
-        const init = this.parseInitializer();
-        if (init.kind === "expr") initExpr = init.expr;
-        // list-initializers for locals not yet supported in codegen — drop.
-      }
-      if (initExpr !== null) {
-        const target: CNode = { kind: "var", pos: declPos, name, resolved: local };
-        stmts.push({ kind: "assign", pos: declPos, target, value: initExpr });
+      if (ts.storage === "static") {
+        this.parseStaticLocal(name, type, declPos);
+      } else {
+        const init = this.parseAutoLocal({
+          name, type, pos: declPos, storage: ts.storage, address: null, linkFile: null, initializer: null,
+        });
+        if (init) stmts.push(init);
       }
       if (!this.lex.ifText(",")) break;
     }
     this.lex.needText(";");
     return { kind: "block", pos, stmts };
+  }
+
+  // Declares the variable and returns the statement that initializes it.
+  private parseAutoLocal(declared: CVariable): CNode | null {
+    // The scope of the name starts before its initializer.
+    this.symbols.declareVariable(declared);
+    const value = this.lex.ifText("=") ? this.parseInitializerFor(declared.type) : null;
+    const type = completeArray(declared.type, value);
+    const local = type === declared.type ? declared : { ...declared, type };
+    this.symbols.declareVariable(local);
+    this.currentFunctionLocals.push(local);
+    if (value === null) return null;
+    const { pos, name } = local;
+    if (value.kind === "list" || type.kind === "array") return { kind: "init", pos, variable: local, value };
+    return { kind: "assign", pos, target: { kind: "var", pos, name, resolved: local }, value: value.expr };
+  }
+
+  private parseStaticLocal(name: string, type: CType, pos: SrcPos): void {
+    const declared: CVariable = {
+      name: `__v_${this.staticLocals.length}_${this.currentFunctionName}`, type, pos,
+      storage: "static", address: null, linkFile: null, initializer: null,
+    };
+    this.symbols.declareVariable(declared, name);
+    const initializer = this.lex.ifText("=") ? this.parseInitializerFor(type) : null;
+    const variable = { ...declared, type: completeArray(type, initializer), initializer };
+    this.symbols.declareVariable(variable, name);
+    this.staticLocals.push(variable);
+  }
+
+  private parseInitializerFor(type: CType): InitializerValue {
+    return normalizeInitializer(type, this.parseInitializer(), (message) => this.lex.throwHere(message));
   }
 
   private parseInitializer(): InitializerValue {
@@ -736,8 +763,7 @@ export class Parser {
     for (const [op, bop] of COMPOUND_ASSIGN) {
       if (this.lex.ifText(op)) {
         const rhs = this.parseAssign();
-        const combined: CNode = { kind: "binary", pos, op: bop, lhs, rhs };
-        return { kind: "assign", pos, target: lhs, value: combined };
+        return { kind: "compound", pos, op: bop, target: lhs, value: rhs };
       }
     }
     return lhs;
@@ -919,7 +945,7 @@ export class Parser {
         return { kind: "const", pos, type: INT, value: enumValue };
       }
       const resolved = this.symbols.lookupVariable(name);
-      return { kind: "var", pos, name, resolved };
+      return { kind: "var", pos, name: resolved?.name ?? name, resolved };
     }
     this.lex.throwUnexpected("expected expression");
   }
@@ -934,14 +960,6 @@ export class Parser {
 // T[a][b] ≡ array-of(array-of(T, b), a).
 function arrayOf(base: CType, dims: ReadonlyArray<number | null>): CType {
   return dims.reduceRight<CType>((of, length) => ({ kind: "array", of, length }), base);
-}
-
-// `int a[] = {1, 2}` and `char s[] = "ab"` take their length from the initializer.
-function completeArray(type: CType, init: InitializerValue | null): CType {
-  if (type.kind !== "array" || type.length !== null || init === null) return type;
-  if (init.kind === "list") return { ...type, length: init.items.length };
-  const e = init.expr;
-  return e.kind === "const" && typeof e.value === "string" ? { ...type, length: e.value.length + 1 } : type;
 }
 
 const COMPOUND_ASSIGN: Array<[string, BinaryOp]> = [

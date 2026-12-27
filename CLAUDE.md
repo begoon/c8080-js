@@ -27,6 +27,7 @@ src/
     symbols.ts            scoped symbol table
     types.ts              exprType, sizeOf, foldConst — the only place
                           for typing and constant folding
+    initializer.ts        brace elision, array lengths, element offsets
     walk.ts               AST traversal, referenced-name collection
     ast.ts                CNode / CType / CVariable / CFunction
     fs.ts                 FileSystem interface + MemoryFileSystem
@@ -85,6 +86,10 @@ use the `asm8080` JS API (`asm()`, `AsmError`, `wrapRk86File`).
 - **Variadic (`...`).** Caller stashes extras into a global
   `__va_args[]` word array before CALL; declared params still follow
   the `__global` convention. Mini printf / sprintf use this.
+- **Static locals.** Stored as globals named `__v_N_<func>`, outside the
+  function's frame, so `__stack` calls don't save and restore them.
+- **Reserved names.** `HIGH` and `LOW` (any case) are asm8080 operators, so
+  C names spelled that way get an `__n_` prefix in the asm.
 
 - **Target.** Built-in `putchar` / `puts` call BDOS by default and the
   Radio-86RK monitor (`0F809h`, LF sent as CR LF) with
@@ -124,5 +129,5 @@ Record any new divergence here so the reason survives refactors.
 - Variadic > 8 args (fixed `__va_args[8]`)
 - Struct pass-by-value / return-by-value in function signatures
 - 32/64-bit arithmetic (`long` is sized right but computed in 16 bits)
-- List initializers for local variables (dropped)
+- Designated initializers (`[1] = 5`, `.x = 5`) are a syntax error
 - `__init` / bss zeroing from `include/c8080/internal.c` not wired in

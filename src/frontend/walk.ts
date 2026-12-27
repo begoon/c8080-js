@@ -11,7 +11,8 @@ export function childNodes(n: CNode): CNode[] {
     case "do": return [n.body, n.cond];
     case "for": return [n.init, n.cond, n.step, n.body].filter((x): x is CNode => x !== null);
     case "return": return n.value ? [n.value] : [];
-    case "assign": return [n.target, n.value];
+    case "assign": case "compound": return [n.target, n.value];
+    case "init": return initializerExprs(n.value);
     case "unary": return [n.arg];
     case "cast": return [n.arg];
     case "binary": return [n.lhs, n.rhs];
@@ -26,6 +27,10 @@ export function childNodes(n: CNode): CNode[] {
   }
 }
 
+function initializerExprs(init: InitializerValue): CNode[] {
+  return init.kind === "expr" ? [init.expr] : init.items.flatMap(initializerExprs);
+}
+
 export function someNode(n: CNode, predicate: (n: CNode) => boolean): boolean {
   return predicate(n) || childNodes(n).some((c) => someNode(c, predicate));
 }
@@ -38,12 +43,8 @@ export function collectReferencedNames(program: Pick<CProgram, "functions" | "gl
     if (n.kind === "var") names.add(n.name);
     childNodes(n).forEach(visit);
   };
-  const visitInitializer = (init: InitializerValue): void => {
-    if (init.kind === "expr") visit(init.expr);
-    else init.items.forEach(visitInitializer);
-  };
   for (const f of program.functions) if (f.body) visit(f.body);
-  for (const g of program.globals) if (g.initializer) visitInitializer(g.initializer);
+  for (const g of program.globals) if (g.initializer) initializerExprs(g.initializer).forEach(visit);
   return names;
 }
 

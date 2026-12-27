@@ -130,8 +130,8 @@ describe("parser — expressions", () => {
     const body = p.functions[0]!.body!;
     if (body.kind !== "block") throw new Error();
     const [a, b] = body.stmts;
-    if (a?.kind !== "assign" || b?.kind !== "assign") throw new Error();
-    if (b.value.kind !== "binary" || b.value.op !== "add") throw new Error();
+    if (a?.kind !== "assign" || b?.kind !== "compound") throw new Error();
+    expect(b.op).toBe("add");
   });
 
   test("unary operators", () => {

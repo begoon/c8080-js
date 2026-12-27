@@ -35,6 +35,10 @@ export type CNode =
   | { readonly kind: "var"; readonly pos: SrcPos; readonly name: string; readonly resolved: CVariable | null }
   | { readonly kind: "load"; readonly pos: SrcPos; readonly target: CNode }
   | { readonly kind: "assign"; readonly pos: SrcPos; readonly target: CNode; readonly value: CNode }
+  // target op= value; the target's address is evaluated once.
+  | { readonly kind: "compound"; readonly pos: SrcPos; readonly op: BinaryOp; readonly target: CNode; readonly value: CNode }
+  // Local array or struct with an initializer.
+  | { readonly kind: "init"; readonly pos: SrcPos; readonly variable: CVariable; readonly value: InitializerValue }
   | { readonly kind: "unary"; readonly pos: SrcPos; readonly op: UnaryOp; readonly arg: CNode }
   | { readonly kind: "cast"; readonly pos: SrcPos; readonly type: CType; readonly arg: CNode }
   | { readonly kind: "binary"; readonly pos: SrcPos; readonly op: BinaryOp; readonly lhs: CNode; readonly rhs: CNode }

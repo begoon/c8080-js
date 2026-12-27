@@ -89,7 +89,7 @@ export function exprType(n: CNode): CType {
     case "const": return n.type;
     case "var": return n.resolved?.type ?? INT;
     case "cast": return n.type;
-    case "assign": return exprType(n.target);
+    case "assign": case "compound": return exprType(n.target);
     case "call": return calledFunctionType(n.target)?.ret ?? INT;
     case "ternary": return commonType(exprType(n.then), exprType(n.else));
     case "member": {
