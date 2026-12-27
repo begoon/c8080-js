@@ -131,12 +131,15 @@ Record any new divergence here so the reason survives refactors.
   adjacent tokens un-split so that form survives.
 - **Commit trailers: none.** Just the body.
 
-## Known gaps (see project memory for priority order)
+## Known gaps (full list, checked by running: `GAPS.md`)
 
 - 8-bit register-direct codegen (perf; correctness already fine)
 - Variadic args over 16 words (fixed `__va_args[16]`) are a warning
-- Struct pass-by-value / return-by-value in function signatures
+- Struct pass-by-value / return-by-value in function signatures; a struct
+  parameter gives a wrong result without a warning
+- Recursion in `__global` functions is not reported (upstream: an error)
 - `long long` is stored in 8 bytes but computed in 32 bits; `float` and
   `double` are not supported
 - `-Oi1080` lacks the 22-byte `ISKRA1080` header (MANUAL.md §14)
-- `__init` / bss zeroing from `include/c8080/internal.c` not wired in
+- Uninitialized globals are zero, but the zeros are stored in the file:
+  `__init` / bss zeroing from `include/c8080/internal.c` is not wired in
