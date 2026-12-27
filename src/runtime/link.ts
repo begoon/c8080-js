@@ -6,7 +6,8 @@ import { Lex } from "../frontend/lex.ts";
 import { MemoryFileSystem } from "../frontend/fs.ts";
 import { Preprocessor } from "../frontend/preprocessor.ts";
 import { Parser } from "../frontend/parser.ts";
-import { collectReferencedNames } from "../frontend/walk.ts";
+import { exprType, isWideType } from "../frontend/types.ts";
+import { collectReferencedNames, someNode } from "../frontend/walk.ts";
 import { PRINTF_SOURCE } from "./printf.ts";
 
 type EmbeddedSource = { readonly provides: readonly string[]; readonly source: string };
@@ -23,7 +24,7 @@ export function linkBuiltins(program: CProgram): CProgram {
   for (const { provides, source } of EMBEDDED_SOURCES) {
     const needs = provides.some((n) => called.has(n) && !defined.has(n));
     if (!needs) continue;
-    const sub = parseEmbedded(source);
+    const sub = parseEmbedded(passesLong(program) ? `#define __PRINTF_LONG\n${source}` : source);
     for (const f of sub.functions) {
       if (defined.has(f.name)) continue; // user override wins
       extraFns.push(f);
@@ -35,6 +36,13 @@ export function linkBuiltins(program: CProgram): CProgram {
     for (const g of sub.globals) extraGlobals.push(g);
   }
   return { ...program, functions: extraFns, globals: extraGlobals };
+}
+
+// Whether printf or sprintf is called with a long somewhere.
+function passesLong(program: CProgram): boolean {
+  return program.functions.some((f) => f.body !== null && someNode(f.body, (n) =>
+    n.kind === "call" && n.target.kind === "var" && (n.target.name === "printf" || n.target.name === "sprintf") &&
+    n.args.some((arg) => isWideType(exprType(arg)))));
 }
 
 function parseEmbedded(source: string): CProgram {

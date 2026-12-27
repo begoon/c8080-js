@@ -36,6 +36,11 @@ export function isByteType(t: CType): boolean {
   return t.kind === "base" && BASE_SIZES[t.base] === 1;
 }
 
+// Integers that take 32 bits to compute with.
+export function isWideType(t: CType): boolean {
+  return t.kind === "base" && (t.base === "long" || t.base === "ulong" || t.base === "llong" || t.base === "ullong");
+}
+
 export function isUnsignedType(t: CType): boolean {
   return t.kind === "base" ? UNSIGNED.has(t.base) : true;
 }
@@ -54,13 +59,13 @@ export function pointee(t: CType): CType | null {
 
 // Integer promotion: everything narrower than int fits in a signed int,
 // except unsigned short, which is as wide as int here.
-function promote(t: CType): CType {
+export function promote(t: CType): CType {
   if (t.kind !== "base") return t;
   if (t.base === "ushort") return UINT;
   return RANK.includes(t.base) ? t : INT;
 }
 
-function commonType(a: CType, b: CType): CType {
+export function commonType(a: CType, b: CType): CType {
   const x = promote(decay(a));
   const y = promote(decay(b));
   if (x.kind !== "base") return x;

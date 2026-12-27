@@ -2,36 +2,13 @@
 // Every program is assembled and run; `want` is what main returns.
 
 import { describe, expect, test } from "bun:test";
-import { asm } from "asm8080";
-import { MemoryFileSystem } from "../../src/frontend/fs.ts";
-import { Preprocessor } from "../../src/frontend/preprocessor.ts";
-import { Lex } from "../../src/frontend/lex.ts";
-import { Parser } from "../../src/frontend/parser.ts";
-import { compileProgram } from "../../src/codegen/i8080/compile.ts";
-import { simulate } from "./sim8080.ts";
-
-function compile(source: string, defaultMode: "global" | "stack" = "global") {
-  const pp = new Preprocessor({ fs: new MemoryFileSystem({ "/a.c": source }) });
-  pp.openFile("/a.c");
-  const program = new Parser(new Lex(pp), { defaultMode }).parseProgram();
-  return compileProgram(program, { org: 0x0100 });
-}
-
-function run(source: string, defaultMode: "global" | "stack" = "global"): number {
-  const { asm: text, warnings } = compile(source, defaultMode);
-  expect(warnings).toEqual([]);
-  // Memory starts dirty, so anything left uninitialized shows up.
-  const memory = new Uint8Array(65536).fill(0xa5);
-  for (const s of asm(text)) memory.set(s.data, s.start);
-  const { hl } = simulate(memory, 0x0100, 2_000_000);
-  return hl > 0x7fff ? hl - 0x10000 : hl;
-}
+import { compile, execute, run, MODES } from "./run.ts";
 
 type Cases = Record<string, readonly [source: string, want: number]>;
 
 function check(title: string, prelude: string, cases: Cases): void {
   describe(title, () => {
-    for (const mode of ["global", "stack"] as const) {
+    for (const mode of MODES) {
       for (const [name, [body, want]] of Object.entries(cases)) {
         test(`${name} [${mode}]`, () => {
           expect(run(`${prelude}\nint main(void) { ${body} }`, mode)).toBe(want);
@@ -123,6 +100,17 @@ check("local initializers", PRELUDE, {
   "array of structs": ["struct S v[2] = {{1, 2, 3}, {4, 5}}; return v[1].x * 100 + v[1].y * 10 + v[1].z;", 450],
   "struct from a struct": ["struct S o = {1, 2, 3}; struct S v[2] = {o, {4}}; return v[0].z * 10 + v[1].x;", 34],
   "union": ["union U { u8 b; int w; } v = {5}; return v.w;", 5],
+  "designated index": ["int v[4] = {[2] = 5, 6}; return v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3];", 56],
+  "designated index sets the length": ["int v[] = {[4] = 1}; return sizeof(v) + v[4];", 11],
+  "designated out of order": ["int v[3] = {[2] = 3, [0] = 1, 2}; return v[0] * 100 + v[1] * 10 + v[2];", 123],
+  "designated twice": ["int v[2] = {1, 2, [0] = 7}; return v[0] * 10 + v[1];", 72],
+  "designated by an enum": ["enum { A, B, C }; int v[3] = {[C] = 1, [A + 1] = 2}; return v[1] * 10 + v[2];", 21],
+  "designated fields": ["struct S v = {.z = 3, .x = 1}; return v.x * 100 + v.y * 10 + v.z;", 103],
+  "field after a designated one": ["struct S v = {.y = 2, 3}; return v.x * 100 + v.y * 10 + v.z;", 23],
+  "designated path": ["struct S v[3] = {[1].y = 5, 6, [2] = {7}}; return v[1].y * 100 + v[1].z * 10 + v[2].x;", 567],
+  "designated path twice": ["struct S v[2] = {[1].x = 1, [1].z = 3}; return v[1].x * 10 + v[1].z;", 13],
+  "designated union member": ["union U { u8 b; int w; } v = {.w = 1000}; return v.w;", 1000],
+  "designated and computed": ["int k = 4; int v[3] = {[1] = k * 2}; return v[0] * 100 + v[1] * 10 + v[2];", 80],
   "scalar in braces": ["int v = {5}; return v;", 5],
   "again on every pass": ["int i, k = 0; for (i = 0; i < 3; i++) { int v[2] = {1, 2}; k += v[1]; v[1] = 9; } return k;", 6],
   "in a for header": ["int k = 0; for (int v[2] = {0, 2}; v[0] < 3; v[0]++) k += v[1]; return k;", 6],
@@ -149,9 +137,11 @@ test("static local survives recursion", () => {
 check("global initializers", `
 struct S { int x; int y; };
 int m[2][2] = {1, 2, 3}; struct S t[2] = {1, 2, 3}; char w[2][3] = {"", "ab"}; char x[2] = "ab"; int after = 7;
-int *p = &m[1][0]; int *q = &t[1].x; int *r = *m + 1;`, {
+int *p = &m[1][0]; int *q = &t[1].x; int *r = *m + 1;
+int d[5] = {[3] = 9, [1] = 7}; struct S e = {.y = 4};`, {
   "without inner braces": ["return m[0][1] * 100 + m[1][0] * 10 + m[1][1];", 230],
   "structs without inner braces": ["return t[1].x * 10 + t[1].y;", 30],
+  "designated": ["return d[1] * 100 + d[3] * 10 + e.y;", 794],
   "strings": ["return w[0][0] + w[1][0] + after;", 104],
   "addresses": ["return *p * 100 + *q * 10 + *r;", 332],
 });
@@ -161,6 +151,10 @@ describe("invalid initializers", () => {
     "int v[2] = {1, 2, 3};": "excess elements in initializer",
     "int v = {1, 2};": "excess elements in initializer",
     "int v[2] = 5;": "invalid initializer",
+    "int v[2] = {[2] = 1};": "array index in initializer exceeds array bounds",
+    "struct { int x; } v = {.q = 1};": "unknown field 'q' in initializer",
+    "struct { int x; } v = {[0] = 1};": "array index in non-array initializer",
+    "int v[2] = {.x = 1};": "field name not in struct or union initializer",
   };
   for (const [declaration, message] of Object.entries(cases)) {
     test(declaration, () => {
@@ -182,4 +176,25 @@ describe("names reserved by the assembler", () => {
       expect(run(`int ${name}(int x) { return x; } int (*p)(int) = ${name}; int main(void) { return p(8); }`)).toBe(8);
     });
   }
+});
+
+describe("names that differ only in case", () => {
+  const cases: Cases = {
+    "globals": ["int foo = 1, Foo = 2, FOO = 3; int main(void) { Foo += 5; return foo * 100 + Foo * 10 + FOO; }", 173],
+    "functions": ["int f(int a, int b) { return a - b; } int F(int a, int b) { return a * b; } int main(void) { return f(F(3, 4), F(1, 2)); }", 10],
+    "function and variable": ["int count = 4; int Count(void) { return count + 1; } int main(void) { return Count() * 10 + count; }", 54],
+    "addresses": ["int g(void) { return 1; } int G(void) { return 2; } int (*p[2])(void) = {g, G}; int main(void) { return p[0]() * 10 + p[1](); }", 12],
+    "high and High": ["int high = 1, High = 2; int main(void) { return high * 10 + High; }", 12],
+    "goto labels": ["int main(void) { int r = 0; goto Next; next: return r + 2; Next: r = 40; goto next; }", 42],
+    "main and Main": ["int Main(void) { return 7; } int main(void) { return Main(); }", 7],
+  };
+  for (const [name, [source, want]] of Object.entries(cases)) {
+    for (const mode of MODES) {
+      test(`${name} [${mode}]`, () => expect(run(source, mode)).toBe(want));
+    }
+  }
+  test("a function named like a built-in one", () => {
+    const source = 'void Puts(char *s) { puts(s); puts(s); } int main(void) { Puts("a"); return 0; }';
+    expect(execute(source).output).toBe("aa");
+  });
 });

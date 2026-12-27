@@ -3,6 +3,7 @@
 
 export type SimResult = {
   readonly hl: number;
+  readonly de: number;
   readonly a: number;
   readonly steps: number;
   readonly memory: Uint8Array;
@@ -102,6 +103,8 @@ class Cpu {
         this.cf = (flags & 0x01) !== 0;
         return true;
       }
+      case 0xE3: { const w = this.readWord(this.sp); this.writeWord(this.sp, this.hl()); this.setHL(w); return true; } // XTHL
+      case 0x33: this.sp = (this.sp + 1) & 0xffff; return true; // INX SP
       case 0x2F: this.a = (~this.a) & 0xff; return true;
       case 0xEB: { const h = this.h, l = this.l; this.h = this.d; this.l = this.e; this.d = h; this.e = l; return true; }
       case 0x23: this.setHL(this.hl() + 1); return true;
@@ -229,7 +232,7 @@ export function simulate(binary: Uint8Array, entry = 0x0100, maxSteps = 200_000)
     if (++steps > maxSteps) throw new Error(`runaway after ${maxSteps} steps`);
   }
   return {
-    hl: cpu.hl(), a: cpu.a, steps, memory: cpu.mem,
+    hl: cpu.hl(), de: cpu.de(), a: cpu.a, steps, memory: cpu.mem,
     output: String.fromCharCode(...outputBytes),
   };
 }

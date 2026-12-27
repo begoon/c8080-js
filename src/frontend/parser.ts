@@ -10,7 +10,9 @@ import type {
   InitializerValue,
   StructField,
 } from "./ast.ts";
-import { completeArray, normalizeInitializer } from "./initializer.ts";
+import {
+  completeArray, normalizeInitializer, type Designator, type ParsedInitializer, type ParsedItem,
+} from "./initializer.ts";
 import { Lex } from "./lex.ts";
 import { SymbolTable } from "./symbols.ts";
 import { INT, UINT, CHAR, decay, foldConst, integerLiteral, sizeOf, sizeOfExpr } from "./types.ts";
@@ -586,23 +588,34 @@ export class Parser {
     return normalizeInitializer(type, this.parseInitializer(), (message) => this.lex.throwHere(message));
   }
 
-  private parseInitializer(): InitializerValue {
-    if (this.lex.ifText("{")) {
-      const items: InitializerValue[] = [];
-      if (!this.lex.ifText("}")) {
-        for (;;) {
-          items.push(this.parseInitializer());
-          if (this.lex.ifText(",")) {
-            if (this.lex.ifText("}")) break;
-            continue;
-          }
-          this.lex.needText("}");
-          break;
-        }
-      }
-      return { kind: "list", items };
+  private parseInitializer(): ParsedInitializer {
+    if (!this.lex.ifText("{")) return { kind: "expr", expr: this.parseAssign() };
+    const items: ParsedItem[] = [];
+    while (!this.lex.ifText("}")) {
+      const path = this.parseDesignators();
+      items.push({ path, value: this.parseInitializer() });
+      if (this.lex.ifText(",")) continue;
+      this.lex.needText("}");
+      break;
     }
-    return { kind: "expr", expr: this.parseAssign() };
+    return { kind: "list", items };
+  }
+
+  // `[2].x =` in front of an initializer.
+  private parseDesignators(): Designator[] {
+    const path: Designator[] = [];
+    for (;;) {
+      if (this.lex.ifText("[")) {
+        path.push({ kind: "index", index: foldConst(this.parseTernary()) });
+        this.lex.needText("]");
+      } else if (this.lex.ifText(".")) {
+        path.push({ kind: "field", field: this.lex.needIdent() });
+      } else {
+        break;
+      }
+    }
+    if (path.length > 0) this.lex.needText("=");
+    return path;
   }
 
   private parseSwitch(): CNode {

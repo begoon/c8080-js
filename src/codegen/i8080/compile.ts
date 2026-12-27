@@ -1,10 +1,12 @@
-import type { CFunction, CNode, CProgram, CType, CVariable, InitializerValue, StructField } from "../../frontend/ast.ts";
+import type { BinaryOp, CFunction, CNode, CProgram, CType, CVariable, InitializerValue, StructField } from "../../frontend/ast.ts";
 import { initializerLeaves, type InitializerLeaf } from "../../frontend/initializer.ts";
 import {
-  INT, calledFunctionType, exprType, findField, foldConst, isByteType, isUnsignedType, memberStruct, pointee, sizeOf,
+  INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isByteType, isWideType, promote, isUnsignedType, memberStruct, pointee, sizeOf,
 } from "../../frontend/types.ts";
 import { collectReferencedNames, isExternDeclaration, someNode } from "../../frontend/walk.ts";
 import { linkBuiltins } from "../../runtime/link.ts";
+import { VA_ARGS_WORDS } from "../../runtime/printf.ts";
+import { LONG_HELPERS } from "./long.ts";
 
 export type CompileResult = {
   readonly asm: string;
@@ -19,7 +21,7 @@ export function compileProgram(
   p: CProgram, options: { org?: number; target?: Target } = {},
 ): CompileResult {
   p = linkBuiltins(p);
-  const out = new Emitter();
+  const out = new Emitter(new SymbolNames(programNames(p)));
   const warnings: string[] = [];
   const org = options.org ?? 0x0100;
   const rk86 = options.target === "rk86";
@@ -60,13 +62,14 @@ export function compileProgram(
 
 function compileFunction(out: Emitter, f: CFunction, warnings: string[]): void {
   out.beginFunction(f);
-  out.label(asmSymbol(f.name));
+  out.label(out.names.label(f.name));
 
   // Prologue: save the "last int param in HL" into its static-stack slot so that
   // subsequent uses can load it via LHLD.
   const lastParam = findLastIntParam(f);
   if (lastParam !== null) {
-    out.instruction("SHLD", paramAddr(f.name, lastParam));
+    const { type } = f.params[lastParam - 1]!;
+    storeAt(out, paramAddr(out.names.unique(f.name), lastParam), isWideType(type) ? type : INT);
   }
 
   compileNode(out, f.body!, warnings);
@@ -76,16 +79,48 @@ function compileFunction(out: Emitter, f: CFunction, warnings: string[]): void {
 
 function findLastIntParam(f: CFunction): number | null {
   for (let i = f.params.length - 1; i >= 0; i--) {
-    if (isIntLike(f.params[i]!.type)) return i + 1; // 1-based
+    if (isIntLike(f.params[i]!.type) || isWideType(f.params[i]!.type)) return i + 1; // 1-based
   }
   return null;
 }
 
+// Names of C functions and variables in the assembler, which ignores case: of
+// names that differ only in case, all but the first get a number.
+class SymbolNames {
+  private readonly spellings = new Map<string, string[]>();
+
+  constructor(names: Iterable<string>) {
+    for (const name of names) {
+      const key = name.toLowerCase();
+      const known = this.spellings.get(key);
+      if (!known) this.spellings.set(key, [name]);
+      else if (!known.includes(name)) known.push(name);
+    }
+  }
+
+  // Unique regardless of case; also names the static frame of a function.
+  unique(name: string): string {
+    const index = this.spellings.get(name.toLowerCase())?.indexOf(name) ?? 0;
+    return index > 0 ? `__n${index}_${name}` : name;
+  }
+
+  // HIGH and LOW are operators of asm8080, in any case, and cannot be labels.
+  label(name: string): string {
+    const unique = this.unique(name);
+    return /^(high|low)$/i.test(unique) ? `__n_${unique}` : unique;
+  }
+}
+
+function programNames(p: CProgram): string[] {
+  const defined = [...p.functions, ...p.globals].map(({ name }) => name);
+  // What the program does not define itself comes from the runtime, which uses
+  // these names as they are.
+  const external = [...collectReferencedNames(p)].filter((name) => !defined.includes(name));
+  return ["main", ...external, ...defined];
+}
+
 function paramAddr(func: string, n: number): string { return `__a_${n}_${func.toLowerCase()}`; }
 function frameAddr(func: string): string { return `__s_${func.toLowerCase()}`; }
-
-// HIGH and LOW are operators of asm8080, in any case, and cannot be labels.
-function asmSymbol(name: string): string { return /^(high|low)$/i.test(name) ? `__n_${name}` : name; }
 
 function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
   switch (n.kind) {
@@ -94,8 +129,7 @@ function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
       return;
     case "return":
       if (n.value !== null) {
-        compileExpression(out, n.value, warnings);
-        convertHL(out, exprType(n.value), out.currentReturnType());
+        compileAs(out, n.value, out.currentReturnType(), warnings);
       }
       out.instruction("RET");
       return;
@@ -110,11 +144,9 @@ function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
       compileLocalInit(out, n.variable, n.value, warnings);
       return;
     case "if": {
-      compileExpression(out, n.cond, warnings);
+      compileCondition(out, n.cond, warnings);
       const elseLabel = out.freshLabel("else");
       const endLabel = out.freshLabel("endif");
-      out.instruction("MOV", "A,H");
-      out.instruction("ORA", "L");
       out.instruction("JZ", n.else ? elseLabel : endLabel);
       compileNode(out, n.then, warnings);
       if (n.else) {
@@ -130,9 +162,7 @@ function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
       const endLabel = out.freshLabel("endwhile");
       out.beginLoop(loopLabel, endLabel);
       out.label(loopLabel);
-      compileExpression(out, n.cond, warnings);
-      out.instruction("MOV", "A,H");
-      out.instruction("ORA", "L");
+      compileCondition(out, n.cond, warnings);
       out.instruction("JZ", endLabel);
       compileNode(out, n.body, warnings);
       out.instruction("JMP", loopLabel);
@@ -148,9 +178,7 @@ function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
       out.label(loopLabel);
       compileNode(out, n.body, warnings);
       out.label(contLabel);
-      compileExpression(out, n.cond, warnings);
-      out.instruction("MOV", "A,H");
-      out.instruction("ORA", "L");
+      compileCondition(out, n.cond, warnings);
       out.instruction("JNZ", loopLabel);
       out.label(endLabel);
       out.endLoop();
@@ -164,9 +192,7 @@ function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
       out.beginLoop(contLabel, endLabel);
       out.label(loopLabel);
       if (n.cond) {
-        compileExpression(out, n.cond, warnings);
-        out.instruction("MOV", "A,H");
-        out.instruction("ORA", "L");
+        compileCondition(out, n.cond, warnings);
         out.instruction("JZ", endLabel);
       }
       compileNode(out, n.body, warnings);
@@ -193,10 +219,10 @@ function compileNode(out: Emitter, n: CNode, warnings: string[]): void {
       compileSwitch(out, n, warnings);
       return;
     case "label":
-      out.label(`.Lu_${n.name}`);
+      out.label(out.gotoLabel(n.name));
       return;
     case "goto":
-      out.instruction("JMP", `.Lu_${n.label}`);
+      out.instruction("JMP", out.gotoLabel(n.label));
       return;
     case "case":
     case "default":
@@ -243,11 +269,13 @@ function isExpressionKind(k: CNode["kind"]): boolean {
   );
 }
 
+// Leaves the result in HL, or in DE:HL for the wide types. Values of 8-byte
+// types are computed in 32 bits.
 function compileExpression(out: Emitter, n: CNode, warnings: string[]): void {
-  // Leaves the 16-bit result in HL.
   const folded = foldConst(n);
   if (folded !== null) {
-    out.instruction("LXI", `H,${toWord(folded)}`);
+    if (isWideType(exprType(n))) loadWideConst(out, folded);
+    else out.instruction("LXI", `H,${toWord(folded)}`);
     return;
   }
   switch (n.kind) {
@@ -267,6 +295,10 @@ function compileExpression(out: Emitter, n: CNode, warnings: string[]): void {
         extendA(out, type);
         return;
       }
+      if (isWideType(type)) {
+        loadWideAt(out, addr);
+        return;
+      }
       out.instruction("LHLD", addr);
       return;
     }
@@ -281,8 +313,7 @@ function compileExpression(out: Emitter, n: CNode, warnings: string[]): void {
       compileUnary(out, n.op, n.arg, warnings);
       return;
     case "cast":
-      compileExpression(out, n.arg, warnings);
-      convertHL(out, exprType(n.arg), n.type);
+      compileAs(out, n.arg, n.type, warnings);
       return;
     case "call":
       compileCall(out, n, warnings);
@@ -293,13 +324,12 @@ function compileExpression(out: Emitter, n: CNode, warnings: string[]): void {
     case "ternary": {
       const elseLabel = out.freshLabel("telse");
       const endLabel = out.freshLabel("tend");
-      compileExpression(out, n.cond, warnings);
-      out.instruction("MOV", "A,H"); out.instruction("ORA", "L");
+      compileCondition(out, n.cond, warnings);
       out.instruction("JZ", elseLabel);
-      compileExpression(out, n.then, warnings);
+      compileAs(out, n.then, exprType(n), warnings);
       out.instruction("JMP", endLabel);
       out.label(elseLabel);
-      compileExpression(out, n.else, warnings);
+      compileAs(out, n.else, exprType(n), warnings);
       out.label(endLabel);
       return;
     }
@@ -331,9 +361,12 @@ function compileAssign(
   }
 
   if (target.kind === "var") {
-    compileExpression(out, value, warnings);
-    storeAt(out, variableAddress(out, target.name, target.resolved), type);
-    if (used) convertHL(out, exprType(value), type);
+    const addr = variableAddress(out, target.name, target.resolved);
+    compileForStore(out, value, type, warnings);
+    storeAt(out, addr, type);
+    if (!used) return;
+    if (isWideType(type)) loadWideAt(out, addr);
+    else convertHL(out, exprType(value), type);
     return;
   }
 
@@ -346,9 +379,16 @@ function compileAssign(
   out.instruction("PUSH", "H");
   if (n.kind === "compound") {
     loadFromHL(out, type);
-    compileOperation(out, n.op, target, n.value, warnings);
+    const operands = !isWideType(type) && keepsLowBits(n.op, n.value) ? UINT : operandType(n.op, target, n.value);
+    convertValue(out, type, operands);
+    compileOperation(out, n.op, target, n.value, operands, warnings);
+    if (!isWideType(operands)) convertValue(out, operands, type);
   } else {
-    compileExpression(out, value, warnings);
+    compileForStore(out, value, type, warnings);
+  }
+  if (isWideType(type)) {
+    storeWide(out, type);
+    return;
   }
   out.instruction("POP", "D");
   out.instruction("XCHG"); // HL = address, DE = value
@@ -363,13 +403,163 @@ function compileAssign(
   }
 }
 
+// Compile a value about to be stored as `type`; the upper byte of HL does not
+// matter for byte types.
+function compileForStore(out: Emitter, n: CNode, type: CType, warnings: string[]): void {
+  if (isWideType(type)) compileAs(out, n, type, warnings);
+  else compileWord(out, n, warnings);
+}
+
+// Store the result of compileForStore. Destroys it for wide types.
 function storeAt(out: Emitter, addr: string, type: CType): void {
   if (isByteType(type)) {
     out.instruction("MOV", "A,L");
     out.instruction("STA", addr);
-  } else {
-    out.instruction("SHLD", addr);
+    return;
   }
+  out.instruction("SHLD", addr);
+  if (!isWideType(type)) return;
+  out.instruction("XCHG");
+  out.instruction("SHLD", `${addr}+2`);
+  storeUpperHalf(out, addr, type);
+}
+
+// The upper four bytes of an 8-byte value whose bits 16..31 are in HL.
+function storeUpperHalf(out: Emitter, addr: string, type: CType): void {
+  if (sizeOf(type) !== 8) return;
+  fillFromSign(out, "H", isUnsignedType(type));
+  out.instruction("MOV", "H,A");
+  out.instruction("MOV", "L,A");
+  out.instruction("SHLD", `${addr}+4`);
+  out.instruction("SHLD", `${addr}+6`);
+}
+
+// Store DE:HL at the address on the stack and keep the value.
+function storeWide(out: Emitter, type: CType): void {
+  if (sizeOf(type) === 8) {
+    fillFromSign(out, "D", isUnsignedType(type));
+    callHelper(out, "__o_store_64");
+  } else {
+    callHelper(out, "__o_store_32");
+  }
+}
+
+// A = 0, or 0FFh if the signed value with this top byte is negative.
+function fillFromSign(out: Emitter, topByte: "D" | "H", unsigned: boolean): void {
+  if (unsigned) {
+    out.instruction("XRA", "A");
+    return;
+  }
+  out.instruction("MOV", `A,${topByte}`);
+  out.instruction("RAL");
+  out.instruction("SBB", "A");
+}
+
+function loadWideAt(out: Emitter, addr: string): void {
+  out.instruction("LHLD", `${addr}+2`);
+  out.instruction("XCHG");
+  out.instruction("LHLD", addr);
+}
+
+function loadWideConst(out: Emitter, value: bigint): void {
+  out.instruction("LXI", `H,${BigInt.asUintN(16, value)}`);
+  out.instruction("LXI", `D,${BigInt.asUintN(16, value >> 16n)}`);
+}
+
+// Compile `n` and convert it to `type`.
+function compileAs(out: Emitter, n: CNode, type: CType, warnings: string[]): void {
+  const from = exprType(n);
+  if (!isWideType(type)) {
+    compileWord(out, n, warnings);
+    convertHL(out, from, type);
+    return;
+  }
+  const folded = foldConst(n);
+  if (folded !== null) {
+    loadWideConst(out, folded);
+    return;
+  }
+  compileExpression(out, n, warnings);
+  convertValue(out, from, type);
+}
+
+// Compile only the low 16 bits of `n`, into HL.
+function compileWord(out: Emitter, n: CNode, warnings: string[]): void {
+  if (!isWideType(exprType(n))) {
+    compileExpression(out, n, warnings);
+    return;
+  }
+  const folded = foldConst(n);
+  if (folded !== null) {
+    out.instruction("LXI", `H,${BigInt.asUintN(16, folded)}`);
+  } else if (n.kind === "var") {
+    out.instruction("LHLD", variableAddress(out, n.name, n.resolved));
+  } else if (n.kind === "cast") {
+    compileWord(out, n.arg, warnings);
+  } else if (n.kind === "unary" && (n.op === "neg" || n.op === "bnot")) {
+    compileWord(out, n.arg, warnings);
+    negateHL(out, n.op);
+  } else if (n.kind === "binary" && keepsLowBits(n.op, n.rhs)) {
+    compileBinary(out, n.op, n.lhs, n.rhs, warnings, UINT);
+  } else if (n.kind === "member" || (n.kind === "unary" && n.op === "deref")) {
+    compileAddrOf(out, n, warnings);
+    loadFromHL(out, UINT);
+  } else {
+    compileExpression(out, n, warnings);
+  }
+}
+
+// Whether the low 16 bits of the result depend only on those of the operands.
+function keepsLowBits(op: BinaryOp, rhs: CNode): boolean {
+  if (op === "shl") {
+    const count = foldConst(rhs);
+    return count !== null && count >= 0n && count < 16n;
+  }
+  return op === "add" || op === "sub" || op === "mul" || op === "and" || op === "or" || op === "xor";
+}
+
+// Convert the value in HL or DE:HL between types.
+function convertValue(out: Emitter, from: CType, to: CType): void {
+  if (!isWideType(to)) {
+    convertHL(out, from, to);
+    return;
+  }
+  if (isWideType(from)) return;
+  if (isUnsignedType(from)) {
+    out.instruction("LXI", "D,0");
+    return;
+  }
+  fillFromSign(out, "H", false);
+  out.instruction("MOV", "D,A");
+  out.instruction("MOV", "E,A");
+}
+
+// Zero flag = the value of `n` is zero.
+function compileCondition(out: Emitter, n: CNode, warnings: string[]): void {
+  compileExpression(out, n, warnings);
+  out.instruction("MOV", "A,H");
+  out.instruction("ORA", "L");
+  if (isWideType(exprType(n))) {
+    out.instruction("ORA", "D");
+    out.instruction("ORA", "E");
+  }
+}
+
+// Type in which the operands of `op` are computed.
+function operandType(op: BinaryOp, lhs: CNode, rhs: CNode): CType {
+  if (op === "shl" || op === "shr") return promote(exprType(lhs));
+  const common = commonType(exprType(lhs), exprType(rhs));
+  // `u < 40000`: the constant is a long, but 16 unsigned bits are enough.
+  const isUnsignedWord = (n: CNode): boolean => {
+    const value = foldConst(n);
+    if (value !== null) return value >= 0n && value <= 0xffffn;
+    return !isWideType(exprType(n)) && isUnsignedType(exprType(n));
+  };
+  return isCompare(op) && isWideType(common) && isUnsignedWord(lhs) && isUnsignedWord(rhs) ? UINT : common;
+}
+
+function isCompare(op: BinaryOp): boolean {
+  return op === "eq" || op === "ne" || op === "lt" || op === "le" || op === "gt" || op === "ge";
 }
 
 // Load the value of type `type` that HL points at. Arrays, structs and
@@ -381,6 +571,10 @@ function loadFromHL(out: Emitter, type: CType): void {
     extendA(out, type);
     return;
   }
+  if (isWideType(type)) {
+    callHelper(out, "__o_load_32");
+    return;
+  }
   out.instruction("MOV", "E,M");
   out.instruction("INX", "H");
   out.instruction("MOV", "D,M");
@@ -388,11 +582,7 @@ function loadFromHL(out: Emitter, type: CType): void {
 }
 
 function compileBinary(
-  out: Emitter,
-  op: string,
-  lhs: CNode,
-  rhs: CNode,
-  warnings: string[],
+  out: Emitter, op: BinaryOp, lhs: CNode, rhs: CNode, warnings: string[], type = operandType(op, lhs, rhs),
 ): void {
   if (op === "comma") {
     compileExpression(out, lhs, warnings);
@@ -401,21 +591,39 @@ function compileBinary(
   }
   // Keep the pointer on the left, so `1 + p` scales like `p + 1`.
   if (op === "add" && !pointee(exprType(lhs)) && pointee(exprType(rhs))) [lhs, rhs] = [rhs, lhs];
-  compileExpression(out, lhs, warnings);
-  compileOperation(out, op, lhs, rhs, warnings);
+  if (isWideType(type)) {
+    // The helpers only know "less than".
+    if (op === "gt" || op === "le") {
+      [lhs, rhs] = [rhs, lhs];
+      op = op === "gt" ? "lt" : "ge";
+    }
+    if ((op === "eq" || op === "ne") && foldConst(rhs) === 0n) {
+      compileCondition(out, lhs, warnings);
+      setBoolFromFlag(out, op === "eq" ? "JZ" : "JNZ");
+      return;
+    }
+  }
+  compileAs(out, lhs, type, warnings);
+  compileOperation(out, op, lhs, rhs, type, warnings);
 }
 
-// Apply `op` with the value of LHS already in HL: push it, compute RHS→HL,
-// pop DE, op (HL op= DE with LHS in DE).
-function compileOperation(out: Emitter, op: string, lhs: CNode, rhs: CNode, warnings: string[]): void {
+// Apply `op` with the value of LHS, converted to `type`, already in place.
+function compileOperation(
+  out: Emitter, op: BinaryOp, lhs: CNode, rhs: CNode, type: CType, warnings: string[],
+): void {
+  if (isWideType(type)) {
+    compileWideOperation(out, op, rhs, type, warnings);
+    return;
+  }
   const elementSize = sizeOf(pointee(exprType(lhs)) ?? { kind: "base", base: "void" });
   const isPointerDifference = op === "sub" && pointee(exprType(rhs)) !== null;
 
+  // Push LHS, compute RHS→HL, pop DE, op (HL op= DE with LHS in DE).
   out.instruction("PUSH", "H");
-  compileExpression(out, rhs, warnings);
+  compileWord(out, rhs, warnings);
   if ((op === "add" || op === "sub") && elementSize > 1 && !isPointerDifference) scaleHL(out, elementSize);
   out.instruction("POP", "D");
-  const signed = !isUnsignedOperand(lhs) && !isUnsignedOperand(rhs);
+  const signed = !isUnsignedType(type);
   switch (op) {
     case "add": out.instruction("DAD", "D"); return;
     case "sub": {
@@ -445,8 +653,7 @@ function compileOperation(out: Emitter, op: string, lhs: CNode, rhs: CNode, warn
       callHelper(out, "__o_shl_u16");
       return;
     case "shr":
-      // The shift count does not affect signedness.
-      callHelper(out, isUnsignedOperand(lhs) ? "__o_shr_u16" : "__o_shr_i16");
+      callHelper(out, signed ? "__o_shr_i16" : "__o_shr_u16");
       return;
     case "eq": case "ne": case "lt": case "le": case "gt": case "ge":
       compileCompare(out, op, signed);
@@ -462,21 +669,46 @@ function compileOperation(out: Emitter, op: string, lhs: CNode, rhs: CNode, warn
   }
 }
 
+// DE:HL = DE:HL op rhs; comparisons leave 0 or 1 in HL.
+function compileWideOperation(out: Emitter, op: BinaryOp, rhs: CNode, type: CType, warnings: string[]): void {
+  out.instruction("PUSH", "D");
+  out.instruction("PUSH", "H");
+  if (op === "shl" || op === "shr") compileWord(out, rhs, warnings);
+  else compileAs(out, rhs, type, warnings);
+  const sign = isUnsignedType(type) ? "u" : "i";
+  switch (op) {
+    case "add": case "sub": case "mul": case "and": case "or": case "xor": case "shl":
+      callHelper(out, `__o_${op}_32`);
+      return;
+    case "div": case "mod": case "shr":
+      callHelper(out, `__o_${op}_${sign}32`);
+      return;
+    case "eq": case "ne":
+      callHelper(out, "__o_equal_32");
+      setBoolFromFlag(out, op === "eq" ? "JZ" : "JNZ");
+      return;
+    case "lt": case "ge":
+      callHelper(out, `__o_less_${sign}32`);
+      setBoolFromFlag(out, op === "lt" ? "JC" : "JNC");
+      return;
+    default:
+      warnings.push(`unhandled binary op '${op}'`);
+  }
+}
+
 function compileShortCircuit(out: Emitter, op: "logand" | "logor", lhs: CNode, rhs: CNode, warnings: string[]): void {
   const falseLabel = out.freshLabel(op === "logand" ? "land0" : "lor0");
   const trueLabel = out.freshLabel(op === "logand" ? "land1" : "lor1");
   const endLabel = out.freshLabel("lend");
   // Evaluate LHS.
-  compileExpression(out, lhs, warnings);
-  out.instruction("MOV", "A,H"); out.instruction("ORA", "L");
+  compileCondition(out, lhs, warnings);
   if (op === "logand") {
     out.instruction("JZ", falseLabel); // if LHS == 0, result = 0
   } else {
     out.instruction("JNZ", trueLabel); // if LHS != 0, result = 1
   }
   // Evaluate RHS.
-  compileExpression(out, rhs, warnings);
-  out.instruction("MOV", "A,H"); out.instruction("ORA", "L");
+  compileCondition(out, rhs, warnings);
   if (op === "logand") {
     out.instruction("JZ", falseLabel); // if RHS == 0, result = 0
     out.instruction("LXI", "H,1");
@@ -556,34 +788,28 @@ function compileUnary(out: Emitter, op: string, arg: CNode, warnings: string[]):
     compileIncDec(out, op, arg, warnings);
     return;
   }
-  compileExpression(out, arg, warnings);
   switch (op) {
     case "neg":
-      out.instruction("MOV", "A,H"); out.instruction("CMA"); out.instruction("MOV", "H,A");
-      out.instruction("MOV", "A,L"); out.instruction("CMA"); out.instruction("MOV", "L,A");
-      out.instruction("INX", "H");
-      return;
     case "bnot":
-      out.instruction("MOV", "A,H"); out.instruction("CMA"); out.instruction("MOV", "H,A");
-      out.instruction("MOV", "A,L"); out.instruction("CMA"); out.instruction("MOV", "L,A");
+      compileExpression(out, arg, warnings);
+      if (isWideType(exprType(arg))) callHelper(out, op === "neg" ? "__o_neg_32" : "__o_not_32");
+      else negateHL(out, op);
       return;
-    case "not": {
-      out.instruction("MOV", "A,H"); out.instruction("ORA", "L");
-      const t = out.freshLabel("notT");
-      const e = out.freshLabel("notE");
-      out.instruction("JZ", t);
-      out.instruction("LXI", "H,0");
-      out.instruction("JMP", e);
-      out.label(t);
-      out.instruction("LXI", "H,1");
-      out.label(e);
+    case "not":
+      compileCondition(out, arg, warnings);
+      setBoolFromFlag(out, "JZ");
       return;
-    }
     default:
       warnings.push(`unhandled unary op '${op}'`);
       out.instruction("LXI", "H,0");
       return;
   }
+}
+
+function negateHL(out: Emitter, op: "neg" | "bnot"): void {
+  out.instruction("MOV", "A,H"); out.instruction("CMA"); out.instruction("MOV", "H,A");
+  out.instruction("MOV", "A,L"); out.instruction("CMA"); out.instruction("MOV", "L,A");
+  if (op === "neg") out.instruction("INX", "H");
 }
 
 function computeMemberAddress(out: Emitter, n: Extract<CNode, { kind: "member" }>, warnings: string[]): StructField | null {
@@ -716,7 +942,7 @@ function compileLocalInit(out: Emitter, v: CVariable, init: InitializerValue, wa
       copyBytes(out, leaf.type.size);
       continue;
     }
-    compileExpression(out, leaf.expr, warnings);
+    compileForStore(out, leaf.expr, leaf.type, warnings);
     storeAt(out, place, leaf.type);
   }
 }
@@ -727,6 +953,16 @@ function compileIncDec(out: Emitter, op: string, arg: CNode, warnings: string[])
   const type = exprType(arg);
   // ++/-- on a pointer scales by pointee size.
   const step = type.kind === "pointer" ? Math.max(sizeOf(type.to), 1) : 1;
+
+  if (isWideType(type)) {
+    compileAddrOf(out, arg, warnings);
+    out.instruction("PUSH", "H");
+    loadFromHL(out, type);
+    callHelper(out, isInc ? "__o_inc_32" : "__o_dec_32");
+    storeWide(out, type);
+    if (!isPre) callHelper(out, isInc ? "__o_dec_32" : "__o_inc_32"); // back to the old value
+    return;
+  }
 
   // For a var: load, mutate, store; result in HL.
   if (arg.kind === "var") {
@@ -798,16 +1034,6 @@ function convertHL(out: Emitter, from: CType, to: CType): void {
   extendA(out, to);
 }
 
-// Whether an operand makes a 16-bit operation unsigned. Constants above
-// INT_MAX are typed `long` in C, but only 16 bits are computed here.
-function isUnsignedOperand(n: CNode): boolean {
-  const type = exprType(n);
-  if (type.kind === "base" && sizeOf(type) < 2) return false; // promoted to int
-  if (isUnsignedType(type)) return true;
-  const value = foldConst(n);
-  return value !== null && value > 0x7fffn;
-}
-
 function callHelper(out: Emitter, name: string): void {
   out.instruction("CALL", name);
   out.noteReference(name);
@@ -849,15 +1075,15 @@ function compileSwitch(out: Emitter, n: Extract<CNode, { kind: "switch" }>, warn
 
   // Dispatcher.
   compileExpression(out, n.expr, warnings);
+  const registers = isWideType(exprType(n.expr)) ? ["L", "H", "E", "D"] : ["L", "H"];
   for (const c of cases) {
-    // 16-bit compare: HL vs c.value.
-    const lo = Number(c.value & 0xffn);
-    const hi = Number((c.value >> 8n) & 0xffn);
-    out.instruction("MOV", "A,L"); out.instruction("CPI", `${lo}`);
     const skip = out.freshLabel("swskip");
-    out.instruction("JNZ", skip);
-    out.instruction("MOV", "A,H"); out.instruction("CPI", `${hi}`);
-    out.instruction("JZ", c.label);
+    registers.forEach((register, i) => {
+      out.instruction("MOV", `A,${register}`);
+      out.instruction("CPI", `${(c.value >> BigInt(i * 8)) & 0xffn}`);
+      if (i < registers.length - 1) out.instruction("JNZ", skip);
+      else out.instruction("JZ", c.label);
+    });
     out.label(skip);
   }
   out.instruction("JMP", defaultLabel ?? endLabel);
@@ -898,34 +1124,63 @@ function compileCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, warnings
   // __stack: the callee's static frame is saved before the call (recursion
   // corrupts it otherwise) and restored after.
   const frame = callee?.storage === "stack" ? frameLayout(callee) : null;
-  const savedWords = frame ? Array.from({ length: frame.size / 2 }, (_, i) => `${frameAddr(name)}+${i * 2}`) : [];
+  const savedWords = frame ? Array.from({ length: frame.size / 2 }, (_, i) => `${frameAddr(out.names.unique(name))}+${i * 2}`) : [];
   for (const addr of savedWords) {
     out.instruction("LHLD", addr);
     out.instruction("PUSH", "H");
   }
 
-  compileArguments(out, name, callee, n.args, warnings);
-  out.instruction("CALL", asmSymbol(name));
+  const paramTypes = callee?.params.map((p) => p.type) ?? calledFunctionType(target)?.params ?? [];
+  compileArguments(out, name, callee?.variadic ?? false, paramTypes, n.args, warnings);
+  out.instruction("CALL", out.names.label(name));
 
   if (savedWords.length > 0) {
-    out.instruction("XCHG"); // DE = retval
-    for (const addr of savedWords.reverse()) {
-      out.instruction("POP", "H");
-      out.instruction("SHLD", addr);
-    }
-    out.instruction("XCHG"); // HL = retval
+    keepingValue(out, exprType(n), () => {
+      for (const addr of savedWords.reverse()) {
+        out.instruction("POP", "H");
+        out.instruction("SHLD", addr);
+      }
+    });
+  }
+}
+
+// Run `body`, which may use A and HL, without losing a value of type `type`.
+function keepingValue(out: Emitter, type: CType, body: () => void): void {
+  const wide = isWideType(type);
+  if (wide) {
+    out.instruction("MOV", "B,D");
+    out.instruction("MOV", "C,E");
+  }
+  out.instruction("XCHG");
+  body();
+  out.instruction("XCHG");
+  if (wide) {
+    out.instruction("MOV", "D,B");
+    out.instruction("MOV", "E,C");
   }
 }
 
 // Evaluate the arguments and leave them where the callee expects them: the last
-// declared one in HL, the others in their static slots.
+// declared one in HL or DE:HL, the others in their static slots.
 function compileArguments(
-  out: Emitter, name: string, callee: CFunction | undefined, args: readonly CNode[], warnings: string[],
+  out: Emitter, name: string, variadic: boolean, paramTypes: readonly CType[], args: readonly CNode[],
+  warnings: string[],
 ): void {
-  const declared = callee?.variadic ? callee.params.length : args.length;
-  // Extra variadic args go into a contiguous global `__va_args` buffer (word per slot).
-  const extras = args.slice(declared).map((arg, i) => ({ arg, slot: vaArgAddr(i) }));
-  const fixed = args.slice(0, declared).map((arg, i) => ({ arg, slot: paramAddr(name, i + 1) }));
+  const declared = variadic ? paramTypes.length : args.length;
+  // Every slot is a word, or as large as the wide type it holds.
+  const slotType = (t: CType): CType => (isWideType(t) ? t : INT);
+  const fixed = args.slice(0, declared).map((arg, i) => ({
+    arg, slot: paramAddr(out.names.unique(name), i + 1), type: slotType(paramTypes[i] ?? exprType(arg)),
+  }));
+  // Extra variadic args go into a contiguous global `__va_args` buffer.
+  let extraSize = 0;
+  const extras = args.slice(declared).map((arg) => {
+    const type = slotType(exprType(arg));
+    const slot = `__va_args+${extraSize}`;
+    extraSize += sizeOf(type);
+    return { arg, slot, type };
+  });
+  if (extraSize > VA_ARGS_WORDS * 2) warnings.push(`too many variadic arguments for ${name}`);
   const stored = [...extras, ...fixed.slice(0, -1)];
   const last = fixed.at(-1);
 
@@ -936,20 +1191,27 @@ function compileArguments(
   const conflicts = later.length > 0 && stored.length > 0 &&
     (out.isCurrentFunction(name) || later.some(({ arg }) => someNode(arg, (c) => c.kind === "call")));
 
-  for (const { arg, slot } of stored) {
-    compileExpression(out, arg, warnings);
-    if (conflicts) out.instruction("PUSH", "H");
-    else out.instruction("SHLD", slot);
+  for (const { arg, slot, type } of stored) {
+    compileForStore(out, arg, type, warnings);
+    if (!conflicts) {
+      storeAt(out, slot, type);
+      continue;
+    }
+    if (isWideType(type)) out.instruction("PUSH", "D");
+    out.instruction("PUSH", "H");
   }
-  if (last) compileExpression(out, last.arg, warnings);
-  if (conflicts) {
-    out.instruction("XCHG"); // DE = last argument
-    for (const { slot } of stored.reverse()) {
+  if (last) compileForStore(out, last.arg, last.type, warnings);
+  if (!conflicts) return;
+  keepingValue(out, last?.type ?? INT, () => {
+    for (const { slot, type } of stored.reverse()) {
       out.instruction("POP", "H");
       out.instruction("SHLD", slot);
+      if (!isWideType(type)) continue;
+      out.instruction("POP", "H");
+      out.instruction("SHLD", `${slot}+2`);
+      storeUpperHalf(out, slot, type);
     }
-    out.instruction("XCHG");
-  }
+  });
 }
 
 // Call through a pointer. The slots of all arguments but the last belong to a
@@ -963,9 +1225,17 @@ function compileIndirectCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, 
   }
   compileExpression(out, n.target, warnings);
   const arg = n.args[0];
+  const type = arg && (calledFunctionType(n.target)?.params[0] ?? exprType(arg));
+  if (arg && type && isWideType(type)) {
+    out.instruction("PUSH", "H");
+    compileAs(out, arg, type, warnings);
+    out.instruction("POP", "B");
+    callHelper(out, "__o_call_bc");
+    return;
+  }
   if (arg) {
     out.instruction("PUSH", "H");
-    compileExpression(out, arg, warnings);
+    compileWord(out, arg, warnings);
     out.instruction("POP", "D");
   } else {
     out.instruction("XCHG");
@@ -973,12 +1243,10 @@ function compileIndirectCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, 
   callHelper(out, "__o_call_de");
 }
 
-function vaArgAddr(idx: number): string { return `__va_args+${idx * 2}`; }
-
 function variableAddress(out: Emitter, name: string, v: CVariable | null): string {
   out.noteReference(name);
   // Unresolved names could be a global variable we'll emit storage for later.
-  if (v === null || v.type.kind === "function") return asmSymbol(name);
+  if (v === null || v.type.kind === "function") return out.names.label(name);
   return out.findVariableStorage(name, v);
 }
 
@@ -997,21 +1265,25 @@ function toWord(n: bigint): string {
   return (n >= -0x8000n && n <= 0xffffn ? n : BigInt.asUintN(16, n)).toString();
 }
 
-// Offsets inside a function's static frame. Params are always 2 bytes
-// (int/pointer) per c8080's calling convention, locals use their real size.
-// __stack frames are padded, because callers save them as words.
-function frameLayout(f: CFunction): { localOffsets: number[]; size: number } {
-  let size = f.params.length * 2;
-  const localOffsets = f.locals.map((l) => {
+// Offsets inside a function's static frame. Params are words, or 4 and 8 bytes
+// for the wide types; locals use their real size. __stack frames are padded,
+// because callers save them as words.
+function frameLayout(f: CFunction): { paramOffsets: number[]; localOffsets: number[]; size: number } {
+  let size = 0;
+  const place = (bytes: number): number => {
     const offset = size;
-    size += Math.max(sizeOf(l.type), 1);
+    size += bytes;
     return offset;
-  });
+  };
+  const paramOffsets = f.params.map(({ type }) => place(isWideType(type) ? sizeOf(type) : 2));
+  const localOffsets = f.locals.map((l) => place(Math.max(sizeOf(l.type), 1)));
   if (f.storage === "stack" && size % 2 !== 0) size++;
-  return { localOffsets, size };
+  return { paramOffsets, localOffsets, size };
 }
 
 class Emitter {
+  constructor(readonly names: SymbolNames) {}
+
   private readonly lines: string[] = [];
   private lastInstruction = "";
   private labelCounter = 0;
@@ -1037,6 +1309,13 @@ class Emitter {
   freshLabel(prefix: string): string {
     this.labelCounter++;
     return `.L${prefix}${this.labelCounter}`;
+  }
+
+  // Numbered, because the assembler ignores case.
+  private readonly gotoLabels: string[] = [];
+  gotoLabel(name: string): string {
+    if (!this.gotoLabels.includes(name)) this.gotoLabels.push(name);
+    return `.Lu${this.gotoLabels.indexOf(name)}_${name}`;
   }
 
   beginLoop(cont: string, end: string): void { this.loopStack.push({ cont, end }); }
@@ -1075,7 +1354,7 @@ class Emitter {
       if (userDefined.has(name)) continue;
       const helper = helpers[name];
       if (!helper) continue;
-      for (const [, callee] of helper.matchAll(/CALL\s+(__o_\w+)/g)) this.noteReference(callee!);
+      for (const [used] of helper.matchAll(/\b__o_\w+/g)) this.noteReference(used);
       this.blank();
       this.raw(helper.trimEnd());
     }
@@ -1086,12 +1365,12 @@ class Emitter {
     if (f !== null) {
       // By identity: an inner block may declare another variable of this name.
       const paramIdx = f.params.indexOf(v);
-      if (paramIdx >= 0) return paramAddr(f.name, paramIdx + 1);
+      if (paramIdx >= 0) return paramAddr(this.names.unique(f.name), paramIdx + 1);
       const localIdx = f.locals.indexOf(v);
-      if (localIdx >= 0) return localAddr(f.name, localIdx);
+      if (localIdx >= 0) return localAddr(this.names.unique(f.name), localIdx);
     }
     if (!this.globalVars.has(name)) this.globalVars.set(name, v);
-    return asmSymbol(name);
+    return this.names.label(name);
   }
 
   declareGlobal(v: CVariable): void {
@@ -1121,20 +1400,19 @@ class Emitter {
     this.label("__static_stack");
     let offset = 0;
     for (const f of this.compiledFunctions) {
-      const { localOffsets, size } = frameLayout(f);
+      const { paramOffsets, localOffsets, size } = frameLayout(f);
+      const name = this.names.unique(f.name);
       if (size > 0) this.directive(`DS   ${size}  ; ${f.name}`);
-      this.lines.push(`${frameAddr(f.name)}: EQU __static_stack+${offset}`);
-      for (let i = 0; i < f.params.length; i++) {
-        this.lines.push(`${paramAddr(f.name, i + 1)}: EQU ${frameAddr(f.name)}+${i * 2}`);
-      }
-      localOffsets.forEach((o, i) => this.lines.push(`${localAddr(f.name, i)}: EQU ${frameAddr(f.name)}+${o}`));
+      this.lines.push(`${frameAddr(name)}: EQU __static_stack+${offset}`);
+      paramOffsets.forEach((o, i) => this.lines.push(`${paramAddr(name, i + 1)}: EQU ${frameAddr(name)}+${o}`));
+      localOffsets.forEach((o, i) => this.lines.push(`${localAddr(name, i)}: EQU ${frameAddr(name)}+${o}`));
       offset += size;
     }
   }
 
   // Functions and variables placed with __address(...).
   private emitFixedAddress(name: string, address: string): void {
-    if (this.references.has(name)) this.lines.push(`${asmSymbol(name)}: EQU ${address}`);
+    if (this.references.has(name)) this.lines.push(`${this.names.label(name)}: EQU ${address}`);
   }
 
   emitGlobalsStorage(warnings: string[]): void {
@@ -1144,7 +1422,7 @@ class Emitter {
     }
     for (const [name, v] of this.globalVars) {
       if (v.address !== null) { this.emitFixedAddress(name, v.address); continue; }
-      this.label(asmSymbol(name));
+      this.label(this.names.label(name));
       if (v.initializer !== null) {
         if (initializerLeaves(v.type, v.initializer).some(({ type, expr }) => !isStaticValue(type, expr))) {
           warnings.push(`${v.pos.file}:${v.pos.line}: initializer element is not constant`);
@@ -1157,12 +1435,7 @@ class Emitter {
     }
     this.images.forEach((leaves, i) => {
       this.label(imageLabel(i));
-      let emitted = 0;
-      for (const { offset, type, expr } of leaves) {
-        if (offset > emitted) this.directive(`DS   ${offset - emitted}`);
-        emitInitializerData(this, type, { kind: "expr", expr });
-        emitted = offset + sizeOf(type);
-      }
+      emitLeaves(this, leaves, 0);
     });
     for (const [text, label] of this.strings) {
       this.label(label);
@@ -1178,6 +1451,7 @@ function localAddr(func: string, idx: number): string {
 }
 
 const RUNTIME_HELPERS: Record<string, string> = {
+  ...LONG_HELPERS,
   __o_mul_u16: `
 __o_mul_u16:
     MOV   B,H
@@ -1413,7 +1687,7 @@ function emitInitializerData(out: Emitter, type: CType, init: InitializerValue):
       if (declared > data.length) out.directiveRaw(`DS   ${declared - data.length}`);
       return;
     }
-    const symbol = addressConstant(e);
+    const symbol = addressConstant(out, e);
     if (symbol !== null && sizeOf(type) === 2) {
       out.directiveRaw(`DW   ${symbol}`);
       return;
@@ -1426,56 +1700,32 @@ function emitInitializerData(out: Emitter, type: CType, init: InitializerValue):
     emitScalarBytes(out, type, v);
     return;
   }
-  // List initializer.
-  if (type.kind === "array") {
-    let emitted = 0;
-    for (const item of init.items) {
-      emitInitializerData(out, type.of, item);
-      emitted += Math.max(sizeOf(type.of), 1);
-    }
-    const total = Math.max(sizeOf(type), 1);
-    if (total > emitted) out.directiveRaw(`DS   ${total - emitted}`);
-    return;
+  emitLeaves(out, initializerLeaves(type, init), Math.max(sizeOf(type), 1));
+}
+
+// Constant data with zeros between the leaves and up to `size`.
+function emitLeaves(out: Emitter, leaves: readonly InitializerLeaf[], size: number): void {
+  let emitted = 0;
+  for (const { offset, type, expr } of leaves) {
+    if (offset > emitted) out.directiveRaw(`DS   ${offset - emitted}`);
+    emitInitializerData(out, type, { kind: "expr", expr });
+    emitted = offset + Math.max(sizeOf(type), 1);
   }
-  if (type.kind === "struct" && type.fields) {
-    // Walk fields in declared order; each one consumes one item. The rest is
-    // zero-padded.
-    let emitted = 0;
-    const items = init.items;
-    for (let i = 0; i < items.length; i++) {
-      const f = type.fields[i]!;
-      if (f.offset > emitted) {
-        out.directiveRaw(`DS   ${f.offset - emitted}`);
-        emitted = f.offset;
-      }
-      emitInitializerData(out, f.type, items[i]!);
-      emitted += Math.max(sizeOf(f.type), 1);
-    }
-    if (type.size > emitted) out.directiveRaw(`DS   ${type.size - emitted}`);
-    return;
-  }
-  // Fallback: emit each element as a bigint if constant.
-  for (const item of init.items) {
-    if (item.kind === "expr") {
-      const v = foldConst(item.expr);
-      if (v !== null) emitScalarBytes(out, { kind: "base", base: "int" }, v);
-      else out.directiveRaw(`DW   0   ; non-const item`);
-    }
-  }
+  if (size > emitted) out.directiveRaw(`DS   ${size - emitted}`);
 }
 
 function isStaticValue(type: CType, e: CNode): boolean {
   while (e.kind === "cast" && !isByteType(e.type)) e = e.arg;
   return foldConst(e) !== null || (e.kind === "const" && typeof e.value === "string") ||
-    (sizeOf(type) === 2 && addressConstant(e) !== null);
+    (sizeOf(type) === 2 && pointerValue(e) !== null);
 }
 
 // Address an initializer denotes: `function`, `array`, `&name`, `&array[2]`,
 // `array + 2`, `&name.field`.
-function addressConstant(n: CNode): string | null {
+function addressConstant(out: Emitter, n: CNode): string | null {
   const a = pointerValue(n);
   if (a === null) return null;
-  const symbol = asmSymbol(a.name);
+  const symbol = out.names.label(a.name);
   return a.offset === 0 ? symbol : `${symbol}${a.offset > 0 ? "+" : ""}${a.offset}`;
 }
 

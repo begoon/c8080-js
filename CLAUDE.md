@@ -33,7 +33,8 @@ src/
     fs.ts                 FileSystem interface + MemoryFileSystem
     node-fs.ts            NodeFileSystem (separate so browser bundle
                           doesn't pull node:fs — do NOT merge back)
-  codegen/i8080/compile.ts   AST → Intel-syntax 8080 asm (single file)
+  codegen/i8080/compile.ts   AST → Intel-syntax 8080 asm
+  codegen/i8080/long.ts      runtime helpers for 32-bit values
   runtime/
     printf.ts             embedded mini printf/sprintf C source string
     link.ts               auto-injects printf source when printf is
@@ -46,7 +47,8 @@ docs/                     browser playground (index.html, style.css,
                           playground.ts → playground.js). conf.js holds
                           an optional `window.c8080EmulatorUrl` override
                           for same-origin emulators.
-test/                     bun:test e2e (compile + asm8080 + sim) + unit
+test/                     bun:test e2e (compile + asm8080 + sim) + unit;
+                          codegen/run.ts has the helpers for new e2e tests
 ```
 
 ## How to run things
@@ -89,7 +91,13 @@ use the `asm8080` JS API (`asm()`, `AsmError`, `wrapRk86File`).
 - **Static locals.** Stored as globals named `__v_N_<func>`, outside the
   function's frame, so `__stack` calls don't save and restore them.
 - **Reserved names.** `HIGH` and `LOW` (any case) are asm8080 operators, so
-  C names spelled that way get an `__n_` prefix in the asm.
+  C names spelled that way get an `__n_` prefix in the asm. Labels ignore
+  case, so of `foo` and `Foo` the second becomes `__n1_Foo` (`SymbolNames`).
+- **32-bit values** live in `DE:HL` (DE = high word), as in upstream: results,
+  and the last parameter if it is a `long`. Other `long` parameters take 4
+  bytes in the frame, and two words in `__va_args`. Helpers take the left
+  operand from the stack. `compileWord` computes only the low word where the
+  rest would be dropped.
 
 - **Target.** Built-in `putchar` / `puts` call BDOS by default and the
   Radio-86RK monitor (`0F809h`, LF sent as CR LF) with
@@ -126,8 +134,8 @@ Record any new divergence here so the reason survives refactors.
 ## Known gaps (see project memory for priority order)
 
 - 8-bit register-direct codegen (perf; correctness already fine)
-- Variadic > 8 args (fixed `__va_args[8]`)
+- Variadic args over 16 words (fixed `__va_args[16]`) are a warning
 - Struct pass-by-value / return-by-value in function signatures
-- 32/64-bit arithmetic (`long` is sized right but computed in 16 bits)
-- Designated initializers (`[1] = 5`, `.x = 5`) are a syntax error
+- `long long` is stored in 8 bytes but computed in 32 bits; `float` and
+  `double` are not supported
 - `__init` / bss zeroing from `include/c8080/internal.c` not wired in
