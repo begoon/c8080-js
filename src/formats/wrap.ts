@@ -1,9 +1,8 @@
 // Format-specific wrappers around a raw assembled payload.
 //
-// - bin                 → raw bytes, no header.
-// - cpm, iskra1080      → raw bytes, no header (CLI may use a different
-//                         extension but the layout is the same — code at
-//                         ORG 0x0100, zero-filled from 0).
+// - bin                 → raw bytes from address 0, no header.
+// - cpm, iskra1080      → raw bytes from the start of the program (0x0100),
+//                         no header, as in a .COM file.
 // - rks                 → custom Specialist tape envelope
 //                         (little-endian start/end + payload + 16-bit
 //                         checksum, no E6 trailer).
@@ -15,9 +14,8 @@ import { wrapRks } from "./rks.ts";
 import type { OutputFormat } from "../cli.ts";
 
 // `buf` is the byte span from `start` (inclusive) to `end` (inclusive) — the
-// caller is responsible for slicing off any leading CP/M zero-fill. For the
-// CP/M / Iskra / plain-bin formats it may instead contain the whole
-// zero-filled image starting at address 0; those just pass through.
+// caller slices off everything before it. Only for plain `bin` it is the whole
+// image from address 0.
 export function wrapForFormat(
   buf: Uint8Array,
   start: number,

@@ -157,14 +157,12 @@ async function main(): Promise<number> {
         return 1;
       }
     }
-    // For `.bin` (CP/M/Iskra), keep the zero-fill from address 0 so the file
-    // loads at 0x0100. For the RK86 tape formats, pack tight from the
-    // first-section start.
+    // Files start with the first byte of the program: CP/M loads them at
+    // 0x0100, the tape formats carry the address. A plain `bin` is an image of
+    // memory from address 0.
     const firstStart = sorted[0]!.start;
     const maxEnd = sorted[sorted.length - 1]!.end;
-    const bufOrigin = (opts.outputFormat === "cpm" || opts.outputFormat === "iskra1080" || opts.outputFormat === "bin")
-      ? 0
-      : firstStart;
+    const bufOrigin = opts.outputFormat === "bin" ? 0 : firstStart;
     const buf = new Uint8Array(maxEnd - bufOrigin + 1);
     for (const s of sections) buf.set(s.data, s.start - bufOrigin);
     const payload = wrapForFormat(buf, firstStart, maxEnd, opts.outputFormat);

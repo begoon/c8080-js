@@ -138,4 +138,5 @@ Record any new divergence here so the reason survives refactors.
 - Struct pass-by-value / return-by-value in function signatures
 - `long long` is stored in 8 bytes but computed in 32 bits; `float` and
   `double` are not supported
+- `-Oi1080` lacks the 22-byte `ISKRA1080` header (MANUAL.md §14)
 - `__init` / bss zeroing from `include/c8080/internal.c` not wired in
