@@ -1,5 +1,5 @@
 import type { BinaryOp, CFunction, CNode, CProgram, CType, CVariable, InitializerValue, StructField } from "../../frontend/ast.ts";
-import { calledName, checkProgram } from "../../frontend/check.ts";
+import { addressTakenFunctions, calledName, checkProgram } from "../../frontend/check.ts";
 import { initializerLeaves, type InitializerLeaf } from "../../frontend/initializer.ts";
 import {
   INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isBoolType, isByteType, isWideType, promote, isUnsignedType, memberStruct, pointee, sizeOf, wrapToType,
@@ -21,10 +21,10 @@ export type Target = "cpm" | "rk86";
 export function compileProgram(
   p: CProgram, options: { org?: number; target?: Target } = {},
 ): CompileResult {
-  checkProgram(p);
+  const checkWarnings = checkProgram(p);
   p = linkBuiltins(p);
   const out = new Emitter(new SymbolNames(programNames(p)));
-  const warnings: string[] = [];
+  const warnings = [...checkWarnings];
   const org = options.org ?? 0x0100;
   const rk86 = options.target === "rk86";
 
@@ -45,11 +45,15 @@ export function compileProgram(
 
   for (const f of p.functions) out.recordFunction(f);
   for (const g of p.globals) out.declareGlobal(g);
+  for (const f of addressTakenFunctions(p)) {
+    if (f.storage === "stack" && frameLayout(f).size > 0) out.usePointerEntry(f.name);
+  }
 
   const userFuncNames = new Set(p.functions.filter((f) => f.body !== null).map((f) => f.name));
   for (const f of p.functions) {
     if (f.body === null) continue;
     compileFunction(out, f, warnings);
+    if (out.hasPointerEntry(f.name)) emitPointerEntry(out, f);
     out.blank();
   }
 
@@ -77,6 +81,41 @@ function compileFunction(out: Emitter, f: CFunction, warnings: string[]): void {
   compileNode(out, f.body!, warnings);
   if (!out.lastWasReturn()) out.instruction("RET");
   out.endFunction();
+}
+
+// Callers of a __stack function save its frame, but a caller through a pointer
+// does not know the function. Pointers to it lead here instead.
+function emitPointerEntry(out: Emitter, f: CFunction): void {
+  const words = frameWords(out, f);
+  out.blank();
+  out.label(out.functionPointer(f.name));
+  const save = (): void => {
+    for (const addr of words) {
+      out.instruction("LHLD", addr);
+      out.instruction("PUSH", "H");
+    }
+  };
+  const argument = f.params.at(-1);
+  if (argument) keepingValue(out, argument.type, save);
+  else save();
+  out.instruction("CALL", out.names.label(f.name));
+  restoreFrame(out, f.type.kind === "function" ? f.type.ret : f.type, words);
+  out.instruction("RET");
+}
+
+function frameWords(out: Emitter, f: CFunction): string[] {
+  const frame = frameAddr(out.names.unique(f.name));
+  return Array.from({ length: frameLayout(f).size / 2 }, (_, i) => `${frame}+${i * 2}`);
+}
+
+// Take the words of a frame back from the stack, keeping the returned value.
+function restoreFrame(out: Emitter, returned: CType, words: readonly string[]): void {
+  keepingValue(out, returned, () => {
+    for (const addr of [...words].reverse()) {
+      out.instruction("POP", "H");
+      out.instruction("SHLD", addr);
+    }
+  });
 }
 
 function findLastIntParam(f: CFunction): number | null {
@@ -1159,8 +1198,7 @@ function compileCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, warnings
 
   // __stack: the callee's static frame is saved before the call (recursion
   // corrupts it otherwise) and restored after.
-  const frame = callee?.storage === "stack" ? frameLayout(callee) : null;
-  const savedWords = frame ? Array.from({ length: frame.size / 2 }, (_, i) => `${frameAddr(out.names.unique(name))}+${i * 2}`) : [];
+  const savedWords = callee?.storage === "stack" ? frameWords(out, callee) : [];
   for (const addr of savedWords) {
     out.instruction("LHLD", addr);
     out.instruction("PUSH", "H");
@@ -1170,14 +1208,7 @@ function compileCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, warnings
   compileArguments(out, name, callee?.variadic ?? false, paramTypes, n.args, warnings);
   out.instruction("CALL", out.names.label(name));
 
-  if (savedWords.length > 0) {
-    keepingValue(out, exprType(n), () => {
-      for (const addr of savedWords.reverse()) {
-        out.instruction("POP", "H");
-        out.instruction("SHLD", addr);
-      }
-    });
-  }
+  if (savedWords.length > 0) restoreFrame(out, exprType(n), savedWords);
 }
 
 // Run `body`, which may use A and HL, without losing a value of type `type`.
@@ -1283,7 +1314,7 @@ function compileIndirectCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, 
 function variableAddress(out: Emitter, name: string, v: CVariable | null): string {
   out.noteReference(name);
   // Unresolved names could be a global variable we'll emit storage for later.
-  if (v === null || v.type.kind === "function") return out.names.label(name);
+  if (v === null || v.type.kind === "function") return out.functionPointer(name);
   return out.findVariableStorage(name, v);
 }
 
@@ -1376,12 +1407,19 @@ class Emitter {
   noteReference(name: string): void { this.references.add(name); }
 
   private readonly declaredFunctions = new Map<string, CFunction>();
+  private readonly pointerEntries = new Set<string>();
   recordFunction(f: CFunction): void {
     // Prefer declarations with a body; otherwise keep the first seen.
     const existing = this.declaredFunctions.get(f.name);
     if (!existing || (f.body !== null && existing.body === null)) {
       this.declaredFunctions.set(f.name, f);
     }
+  }
+  usePointerEntry(name: string): void { this.pointerEntries.add(name); }
+  hasPointerEntry(name: string): boolean { return this.pointerEntries.has(name); }
+  // What a pointer to the function holds; the plain label for other names.
+  functionPointer(name: string): string {
+    return this.hasPointerEntry(name) ? `__p_${this.names.unique(name)}` : this.names.label(name);
   }
   findFunction(name: string): CFunction | undefined { return this.declaredFunctions.get(name); }
 
@@ -1767,7 +1805,7 @@ function isStaticValue(type: CType, e: CNode): boolean {
 function addressConstant(out: Emitter, n: CNode): string | null {
   const a = pointerValue(n);
   if (a === null) return null;
-  const symbol = out.names.label(a.name);
+  const symbol = out.functionPointer(a.name);
   return a.offset === 0 ? symbol : `${symbol}${a.offset > 0 ? "+" : ""}${a.offset}`;
 }
 

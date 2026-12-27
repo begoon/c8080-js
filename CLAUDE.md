@@ -29,6 +29,7 @@ src/
                           for typing and constant folding
     check.ts              errors for C that would compile into wrong code:
                           struct arguments, recursion in __global functions
+                          (a warning if only possible through a pointer)
     initializer.ts        brace elision, array lengths, element offsets
     walk.ts               AST traversal, referenced-name collection
     ast.ts                CNode / CType / CVariable / CFunction
@@ -82,6 +83,9 @@ use the `asm8080` JS API (`asm()`, `AsmError`, `wrapRk86File`).
   to stash the return value, `POP`/`SHLD` the words back in LIFO order,
   `XCHG` return into `HL`. Frames are padded to an even size. `-S` makes
   this the default mode.
+- **Pointers to `__stack` functions** hold `__p_<func>`, an entry that saves the
+  frame, calls the function and restores the frame, since a caller through a
+  pointer cannot. Emitted only if the address is taken.
 - **Argument order.** Slots are shared by all calls of a function, so
   when a later argument contains a call (or the function calls itself),
   arguments wait on the CPU stack until all are evaluated.
@@ -139,8 +143,6 @@ Record any new divergence here so the reason survives refactors.
 - Variadic args over 16 words (fixed `__va_args[16]`) are a warning
 - Struct pass-by-value / return-by-value in function signatures (a
   struct parameter or argument is an error)
-- Recursion through a function pointer is not detected and corrupts the frame,
-  even in `__stack` functions
 - `long long` is stored in 8 bytes but computed in 32 bits; `float` and
   `double` are not supported
 - `-Oi1080` lacks the 22-byte `ISKRA1080` header (MANUAL.md §14)

@@ -27,7 +27,7 @@ export function childNodes(n: CNode): CNode[] {
   }
 }
 
-function initializerExprs(init: InitializerValue): CNode[] {
+export function initializerExprs(init: InitializerValue): CNode[] {
   return init.kind === "expr" ? [init.expr] : init.items.flatMap(initializerExprs);
 }
 

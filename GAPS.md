@@ -6,9 +6,6 @@ otherwise. The most harmful come first.
 
 ## Wrong result without a warning
 
-- **Recursion through a function pointer.** A function that calls itself
-  through a pointer overwrites its own parameters and locals, even if it is
-  `__stack`: the caller saves the frame only when it calls by name.
 - **`long long` arithmetic.** Stored in 8 bytes, computed in 32 bits:
   `long long a = 4294967296; a != 0` is false.
 
@@ -21,6 +18,9 @@ otherwise. The most harmful come first.
   calling convention keeps parameters and locals in fixed memory. Declare the
   function `__stack` or compile with `-S`. Functions without parameters and
   locals may recurse. Up to 0.3.0 this compiled without a warning.
+- **Recursion of `__global` functions through a pointer.** Overwrites their
+  parameters and locals. The compiler only warns, because it cannot know which
+  function a pointer calls. `__stack` functions (or `-S`) work.
 - **Structs returned by value.** Warning `cannot take address of call`.
 - **`float` and `double`.** The types are accepted, but the values are treated
   as 16-bit integers, and a literal such as `1.5` is a syntax error.
