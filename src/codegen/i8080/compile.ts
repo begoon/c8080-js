@@ -1,4 +1,5 @@
 import type { BinaryOp, CFunction, CNode, CProgram, CType, CVariable, InitializerValue, StructField } from "../../frontend/ast.ts";
+import { calledName, checkProgram } from "../../frontend/check.ts";
 import { initializerLeaves, type InitializerLeaf } from "../../frontend/initializer.ts";
 import {
   INT, UINT, calledFunctionType, commonType, exprType, findField, foldConst, isByteType, isWideType, promote, isUnsignedType, memberStruct, pointee, sizeOf,
@@ -20,6 +21,7 @@ export type Target = "cpm" | "rk86";
 export function compileProgram(
   p: CProgram, options: { org?: number; target?: Target } = {},
 ): CompileResult {
+  checkProgram(p);
   p = linkBuiltins(p);
   const out = new Emitter(new SymbolNames(programNames(p)));
   const warnings: string[] = [];
@@ -1109,15 +1111,11 @@ function compileSwitch(out: Emitter, n: Extract<CNode, { kind: "switch" }>, warn
 }
 
 function compileCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, warnings: string[]): void {
-  // f(), (*f)() and (&f)() all call f directly.
-  let target = n.target;
-  while (target.kind === "unary" && (target.op === "deref" || target.op === "addr")) target = target.arg;
-  if (target.kind !== "var" || (target.resolved !== null && target.resolved.type.kind !== "function")) {
+  const name = calledName(n);
+  if (name === null) {
     compileIndirectCall(out, n, warnings);
     return;
   }
-
-  const name = target.name;
   out.noteReference(name);
   const callee = out.findFunction(name);
 
@@ -1130,7 +1128,7 @@ function compileCall(out: Emitter, n: Extract<CNode, { kind: "call" }>, warnings
     out.instruction("PUSH", "H");
   }
 
-  const paramTypes = callee?.params.map((p) => p.type) ?? calledFunctionType(target)?.params ?? [];
+  const paramTypes = callee?.params.map((p) => p.type) ?? calledFunctionType(n.target)?.params ?? [];
   compileArguments(out, name, callee?.variadic ?? false, paramTypes, n.args, warnings);
   out.instruction("CALL", out.names.label(name));
 

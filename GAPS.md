@@ -1,18 +1,14 @@
 # Known gaps
 
 What the compiler does not do yet, or does differently from C. Each entry was
-checked by running a program on version 0.3.0 (2026-12-27), unless it says
+checked by running a program (2026-12-27, after version 0.3.0), unless it says
 otherwise. The most harmful come first.
 
 ## Wrong result without a warning
 
-- **Struct parameters by value.** `int f(struct S s)` receives only garbage or
-  part of the struct: with `{1, 2}`, `s.x * 10 + s.y` gives 1 instead of 12.
-  Pass a pointer. Plain assignment `a = b` copies structs correctly.
-- **Recursion in `__global` functions.** The default calling convention keeps
-  parameters and locals in fixed memory, so a recursive function overwrites
-  its own variables. Declare it `__stack` or compile with `-S`. Upstream
-  reports an error here; we do not.
+- **Recursion through a function pointer.** A function that calls itself
+  through a pointer overwrites its own parameters and locals, even if it is
+  `__stack`: the caller saves the frame only when it calls by name.
 - **`long long` arithmetic.** Stored in 8 bytes, computed in 32 bits:
   `long long a = 4294967296; a != 0` is false.
 - **Conversion to `_Bool`.** Keeps the low byte instead of testing for zero:
@@ -20,6 +16,13 @@ otherwise. The most harmful come first.
 
 ## Not supported
 
+- **Struct parameters by value.** An error; pass a pointer. Plain assignment
+  `a = b` copies structs correctly. Up to 0.3.0 this compiled into a program
+  with wrong results.
+- **Recursion in `__global` functions.** An error, as upstream: the default
+  calling convention keeps parameters and locals in fixed memory. Declare the
+  function `__stack` or compile with `-S`. Functions without parameters and
+  locals may recurse. Up to 0.3.0 this compiled without a warning.
 - **Structs returned by value.** Warning `cannot take address of call`.
 - **`float` and `double`.** The types are accepted, but the values are treated
   as 16-bit integers, and a literal such as `1.5` is a syntax error.

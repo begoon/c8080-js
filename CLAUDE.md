@@ -27,6 +27,8 @@ src/
     symbols.ts            scoped symbol table
     types.ts              exprType, sizeOf, foldConst — the only place
                           for typing and constant folding
+    check.ts              errors for C that would compile into wrong code:
+                          struct arguments, recursion in __global functions
     initializer.ts        brace elision, array lengths, element offsets
     walk.ts               AST traversal, referenced-name collection
     ast.ts                CNode / CType / CVariable / CFunction
@@ -135,9 +137,10 @@ Record any new divergence here so the reason survives refactors.
 
 - 8-bit register-direct codegen (perf; correctness already fine)
 - Variadic args over 16 words (fixed `__va_args[16]`) are a warning
-- Struct pass-by-value / return-by-value in function signatures; a struct
-  parameter gives a wrong result without a warning
-- Recursion in `__global` functions is not reported (upstream: an error)
+- Struct pass-by-value / return-by-value in function signatures (a
+  struct parameter or argument is an error)
+- Recursion through a function pointer is not detected and corrupts the frame,
+  even in `__stack` functions
 - `long long` is stored in 8 bytes but computed in 32 bits; `float` and
   `double` are not supported
 - `-Oi1080` lacks the 22-byte `ISKRA1080` header (MANUAL.md §14)
