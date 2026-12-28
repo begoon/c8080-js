@@ -15,7 +15,7 @@ import {
 } from "./initializer.ts";
 import { Lex } from "./lex.ts";
 import { SymbolTable } from "./symbols.ts";
-import { INT, UINT, CHAR, decay, foldConst, integerLiteral, sizeOf, sizeOfExpr } from "./types.ts";
+import { INT, UINT, CHAR, builtinFunctionType, decay, exprType, foldConst, integerLiteral, promote, sizeOf, sizeOfExpr } from "./types.ts";
 
 const BASE_TYPE_KEYWORDS = new Set([
   "void", "char", "short", "int", "long", "signed", "unsigned", "_Bool", "float", "double",
@@ -519,7 +519,7 @@ export class Parser {
     }
     if (this.lex.peekIdent("typedef")) { this.parseTypedef(); return { kind: "block", pos, stmts: [] }; }
     if (this.isDeclStart()) return this.parseLocalDecl();
-    const e = this.parseExpression();
+    const e = this.parseExpressionWithComma();
     this.lex.needText(";");
     return e;
   }
@@ -622,7 +622,7 @@ export class Parser {
     const pos = this.pos();
     this.lex.advance();
     this.lex.needText("(");
-    const expr = this.parseExpression();
+    const expr = this.parseExpressionWithComma();
     this.lex.needText(")");
     const body = this.parseStatement();
     return { kind: "switch", pos, expr, body };
@@ -671,7 +671,7 @@ export class Parser {
     const pos = this.pos();
     this.lex.advance();
     let value: CNode | null = null;
-    if (!this.lex.peekText(";")) value = this.parseExpression();
+    if (!this.lex.peekText(";")) value = this.parseExpressionWithComma();
     this.lex.needText(";");
     return { kind: "return", pos, value };
   }
@@ -680,7 +680,7 @@ export class Parser {
     const pos = this.pos();
     this.lex.advance();
     this.lex.needText("(");
-    const cond = this.parseExpression();
+    const cond = this.parseExpressionWithComma();
     this.lex.needText(")");
     const then = this.parseStatement();
     let els: CNode | null = null;
@@ -695,7 +695,7 @@ export class Parser {
     const pos = this.pos();
     this.lex.advance();
     this.lex.needText("(");
-    const cond = this.parseExpression();
+    const cond = this.parseExpressionWithComma();
     this.lex.needText(")");
     const body = this.parseStatement();
     return { kind: "while", pos, cond, body };
@@ -708,7 +708,7 @@ export class Parser {
     if (!this.lex.peekIdent("while")) this.lex.throwUnexpected("expected 'while'");
     this.lex.advance();
     this.lex.needText("(");
-    const cond = this.parseExpression();
+    const cond = this.parseExpressionWithComma();
     this.lex.needText(")");
     this.lex.needText(";");
     return { kind: "do", pos, body, cond };
@@ -847,6 +847,10 @@ export class Parser {
 
   private parseUnary(): CNode {
     const pos = this.pos();
+    if (this.lex.ifText("+")) {
+      const arg = this.parseUnary();
+      return { kind: "cast", pos, type: promote(exprType(arg)), arg };
+    }
     for (const [tok, op] of UNARY_OPS) {
       if (this.lex.ifText(tok)) {
         const arg = this.parseUnary();
@@ -890,7 +894,7 @@ export class Parser {
         continue;
       }
       if (this.lex.ifText("[")) {
-        const index = this.parseExpression();
+        const index = this.parseExpressionWithComma();
         this.lex.needText("]");
         // Model as *(node + index).
         const plus: CNode = { kind: "binary", pos, op: "add", lhs: node, rhs: index };
@@ -957,10 +961,17 @@ export class Parser {
       if (enumValue !== null) {
         return { kind: "const", pos, type: INT, value: enumValue };
       }
-      const resolved = this.symbols.lookupVariable(name);
+      const resolved = this.symbols.lookupVariable(name) ?? this.undeclaredBuiltin(name, pos);
       return { kind: "var", pos, name: resolved?.name ?? name, resolved };
     }
     this.lex.throwUnexpected("expected expression");
+  }
+
+  // Without its type, `p = puts` would read the code of puts as a variable. A
+  // plain call does not need it.
+  private undeclaredBuiltin(name: string, pos: SrcPos): CVariable | null {
+    const type = this.lex.peekText("(") ? null : builtinFunctionType(name);
+    return type && { name, type, pos, storage: "extern", address: null, linkFile: null, initializer: null };
   }
 
   // ---------- helpers ----------

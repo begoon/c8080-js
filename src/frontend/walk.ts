@@ -27,6 +27,22 @@ export function childNodes(n: CNode): CNode[] {
   }
 }
 
+// Whether nothing uses the value of `child`, a child node of `n`; `unused` says
+// the same about `n` itself.
+export function valueIsUnused(n: CNode, child: CNode, unused: boolean): boolean {
+  switch (n.kind) {
+    case "block": return true;
+    case "if": case "while": case "do": return child !== n.cond;
+    case "for": return child !== n.cond;
+    case "switch": return child !== n.expr;
+    case "pushPop": return child === n.body;
+    case "binary": return n.op === "comma" && (child === n.lhs || unused);
+    case "ternary": return child !== n.cond && unused;
+    case "cast": return unused || (n.type.kind === "base" && n.type.base === "void");
+    default: return false;
+  }
+}
+
 export function initializerExprs(init: InitializerValue): CNode[] {
   return init.kind === "expr" ? [init.expr] : init.items.flatMap(initializerExprs);
 }

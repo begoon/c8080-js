@@ -1,7 +1,7 @@
 # Known gaps
 
 What the compiler does not do yet, or does differently from C. Each entry was
-checked by running a program (2026-12-27, after version 0.4.1), unless it says
+checked by running a program (2026-12-28, after version 0.5.0), unless it says
 otherwise.
 
 ## Not supported
@@ -27,11 +27,6 @@ otherwise.
 - **`printf` formats.** `%d %i %u %x %X`, the same with `l`, `%s %c %%`, a width
   and the flags `-` and `0`. Anything else (`%f`, `%+d`, `%.3s`, `%*d`) is
   printed as it is; a warning says so if the format is a constant.
-- **Result of `printf`.** Always 0 instead of the number of characters.
-  `sprintf` returns its length correctly.
-- **Built-in functions used as pointers without a declaration.**
-  `int (*p)(char *) = puts;` gives a wrong pointer without a warning unless
-  `puts` is declared first.
 - **Variadic arguments over 16 words.** Warning; a `long` takes two words.
 - **CMM.** `-m` is an error; `CMM.md` describes the language.
 

@@ -29,7 +29,8 @@ src/
                           for typing and constant folding
     check.ts              errors for C that would compile into wrong code:
                           struct arguments, recursion in __global functions
-                          (a warning if only possible through a pointer)
+                          (a warning if only possible through a pointer),
+                          functions used as pointers before their declaration
     check-long-long.ts    warnings where 32 bits are not enough for long long
     initializer.ts        brace elision, array lengths, element offsets
     walk.ts               AST traversal, referenced-name collection

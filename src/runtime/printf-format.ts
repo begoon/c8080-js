@@ -4,7 +4,7 @@
 import type { CNode, CProgram } from "../frontend/ast.ts";
 import { calledName } from "../frontend/check.ts";
 import { exprType, isWideType, sizeOf } from "../frontend/types.ts";
-import { childNodes, initializerExprs } from "../frontend/walk.ts";
+import { childNodes, initializerExprs, valueIsUnused } from "../frontend/walk.ts";
 import { PRINTF_FEATURES, type PrintfFeature } from "./printf.ts";
 
 // Position of the format among the arguments.
@@ -23,7 +23,7 @@ export function printfUse(program: CProgram, builtin: ReadonlySet<string>): Prin
     const texts = format ? literals(format) : null;
     if (texts === null) {
       // The format is known only when the program runs.
-      PRINTF_FEATURES.forEach((f) => features.add(f));
+      PRINTF_FEATURES.filter((f) => f !== "RESULT").forEach((f) => features.add(f));
       return;
     }
     for (const text of texts) {
@@ -33,18 +33,19 @@ export function printfUse(program: CProgram, builtin: ReadonlySet<string>): Prin
       if (problem) warnings.push(`${call.pos.file}:${call.pos.line}:${call.pos.column}: ${name}: ${problem}`);
     }
   };
-  const visit = (n: CNode): void => {
+  const visit = (n: CNode, unused = false): void => {
     if (n.kind === "var" && builtin.has(n.name) && n.name in FORMAT_INDEX) PRINTF_FEATURES.forEach((f) => features.add(f)); // called by pointer
     const name = n.kind === "call" ? calledName(n) : null;
     if (n.kind !== "call" || name === null || !builtin.has(name) || !(name in FORMAT_INDEX)) {
-      childNodes(n).forEach(visit);
+      for (const child of childNodes(n)) visit(child, valueIsUnused(n, child, unused));
       return;
     }
+    if (name === "printf" && !unused) features.add("RESULT");
     visitCall(name, n);
-    n.args.forEach(visit);
+    for (const arg of n.args) visit(arg);
   };
-  for (const f of program.functions) if (f.body) visit(f.body);
-  for (const g of program.globals) if (g.initializer) initializerExprs(g.initializer).forEach(visit);
+  for (const f of program.functions) if (f.body) visit(f.body, true);
+  for (const g of program.globals) if (g.initializer) for (const e of initializerExprs(g.initializer)) visit(e);
   return { features, warnings };
 }
 

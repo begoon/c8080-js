@@ -12,6 +12,7 @@ type Call = Extract<CNode, { kind: "call" }>;
 export function checkProgram(program: CProgram): string[] {
   const defined = program.functions.filter((f) => f.body !== null);
   for (const f of defined) checkStructParameters(f);
+  checkUndeclaredFunctions(program);
   checkRecursion(defined);
   return pointerRecursion(defined, addressTakenFunctions(program));
 }
@@ -25,6 +26,21 @@ function checkStructParameters(f: CFunction): void {
       if (exprType(arg).kind === "struct") fail(arg.pos, "struct argument by value is not supported, pass a pointer");
     }
   }
+}
+
+// A function used before its declaration would be read as an int variable.
+// Calls and `&function` do not depend on the type.
+function checkUndeclaredFunctions(program: CProgram): void {
+  const names = new Set(program.functions.map(({ name }) => name));
+  const visit = (n: CNode): void => {
+    if (n.kind === "var" && n.resolved === null && names.has(n.name)) {
+      fail(n.pos, `function '${n.name}' is used as a pointer before it is declared`);
+    }
+    if (n.kind === "call" && calledName(n) !== null) n.args.forEach(visit);
+    else if (n.kind !== "unary" || n.op !== "addr" || n.arg.kind !== "var") childNodes(n).forEach(visit);
+  };
+  for (const f of program.functions) if (f.body) visit(f.body);
+  for (const g of program.globals) if (g.initializer) initializerExprs(g.initializer).forEach(visit);
 }
 
 // The frame of a __global function is static, so a call that comes back to the

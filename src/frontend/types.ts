@@ -51,6 +51,20 @@ export function isUnsignedType(t: CType): boolean {
   return t.kind === "base" ? UNSIGNED.has(t.base) : true;
 }
 
+const TEXT: CType = { kind: "pointer", to: CHAR };
+
+// Functions that the compiler provides, for programs that do not declare them.
+const BUILTIN_FUNCTIONS: ReadonlyMap<string, CType> = new Map([
+  ["putchar", { kind: "function", ret: INT, params: [INT] }],
+  ["puts", { kind: "function", ret: INT, params: [TEXT] }],
+  ["printf", { kind: "function", ret: INT, params: [TEXT] }],
+  ["sprintf", { kind: "function", ret: INT, params: [TEXT, TEXT] }],
+]);
+
+export function builtinFunctionType(name: string): CType | null {
+  return BUILTIN_FUNCTIONS.get(name) ?? null;
+}
+
 // Arrays and functions used as values become pointers.
 export function decay(t: CType): CType {
   if (t.kind === "array") return { kind: "pointer", to: t.of };
