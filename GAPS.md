@@ -24,9 +24,14 @@ otherwise.
   as 16-bit integers, and a literal such as `1.5` is a syntax error.
 - **Calls by pointer with more than one argument.** Warning; the other
   arguments belong to slots of a callee that is not known at the call.
-- **`printf` formats.** Only `%d`, `%s`, `%c`, `%%`, and `%ld` / `%lu` when a
-  `long` is passed. `%u`, `%x`, widths and the rest are printed as they are,
-  without a warning.
+- **`printf` formats.** `%d %i %u %x %X`, the same with `l`, `%s %c %%`, a width
+  and the flags `-` and `0`. Anything else (`%f`, `%+d`, `%.3s`, `%*d`) is
+  printed as it is; a warning says so if the format is a constant.
+- **Result of `printf`.** Always 0 instead of the number of characters.
+  `sprintf` returns its length correctly.
+- **Built-in functions used as pointers without a declaration.**
+  `int (*p)(char *) = puts;` gives a wrong pointer without a warning unless
+  `puts` is declared first.
 - **Variadic arguments over 16 words.** Warning; a `long` takes two words.
 - **CMM.** `-m` is an error; `CMM.md` describes the language.
 

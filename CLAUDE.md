@@ -40,7 +40,10 @@ src/
   codegen/i8080/compile.ts   AST → Intel-syntax 8080 asm
   codegen/i8080/long.ts      runtime helpers for 32-bit values
   runtime/
-    printf.ts             embedded mini printf/sprintf C source string
+    printf.ts             embedded mini printf/sprintf C source; all but
+                          %d %s %c is under #ifdef __PRINTF_*
+    printf-format.ts      reads format strings: which parts a program needs,
+                          warnings for wrong calls
     link.ts               auto-injects printf source when printf is
                           called but not user-defined; called by
                           compileProgram before codegen

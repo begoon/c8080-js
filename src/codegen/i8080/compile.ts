@@ -23,7 +23,9 @@ export function compileProgram(
   p: CProgram, options: { org?: number; target?: Target } = {},
 ): CompileResult {
   const warnings = [...checkProgram(p), ...longLongWarnings(p)];
-  p = linkBuiltins(p);
+  const linked = linkBuiltins(p);
+  p = linked.program;
+  warnings.push(...linked.warnings);
   const out = new Emitter(new SymbolNames(programNames(p)));
   const org = options.org ?? 0x0100;
   const rk86 = options.target === "rk86";

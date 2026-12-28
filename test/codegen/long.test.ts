@@ -244,7 +244,7 @@ describe("printing a long", () => {
     expect(compile('int main(void) { printf("%d", 1); return 0; }').asm).not.toContain("putlong");
   });
   test("too many arguments", () => {
-    const { warnings } = compile(`int main(void) { printf("", ${Array(9).fill("1L").join(", ")}); return 0; }`);
+    const { warnings } = compile(`int main(void) { printf("${"%ld".repeat(9)}", ${Array(9).fill("1L").join(", ")}); return 0; }`);
     expect(warnings).toEqual(["too many variadic arguments for printf"]);
   });
 });
